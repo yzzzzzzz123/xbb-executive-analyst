@@ -3,7 +3,8 @@
 const assert = require("node:assert/strict");
 const { createRequestMetrics, safeRequestMetrics, summarizeTimings } = require("../shared/observability/request-metrics.js");
 const { safeStatus } = require("../shared/wecom/status-writer.js");
-const { createLongConnectionHandler, createProgressPublisher, retryTransient } = require("../shared/wecom/long-connection-handler.js");
+const { createLongConnectionHandler, createProgressPublisher, operationalFailure, retryTransient } = require("../shared/wecom/long-connection-handler.js");
+const { AgentTurnFailureError } = require("../shared/codex/persistent-agent.js");
 const { withinBudget, DeliveryTimeoutError } = require("../shared/wecom/delivery-budget.js");
 const { formatQueryProgress } = require("../shared/xbb/query-progress.js");
 
@@ -113,6 +114,49 @@ async function runDeliveryChecks() {
   return { synthetic: true, checks: 23, samples: [...measured, ...stalledStatuses, ...renderStatuses].filter((value) => value.status === "request_measured") };
 }
 
+async function runFailureRouteChecks() {
+  const cases = [
+    { name: "business-plain-error", question: "集团9月商机质量", error: new Error("PRIVATE raw failure"), route: "xbb", message: /经营分析未完成/ },
+    { name: "general-plain-error", question: "解释二分查找", error: new Error("PRIVATE raw failure"), route: "general", message: /本轮回答未完成/ },
+    { name: "business-runner-fatal", question: "集团9月商机质量", error: Object.assign(new Error("PRIVATE process details"), { fatalCode: "runner_isolation_failed" }), route: "xbb", message: /本次经营分析已停止：后台查询的运行环境校验未通过/ },
+    { name: "business-unconfirmed-fatal", question: "集团9月商机质量", error: Object.assign(new Error("PRIVATE process details"), { fatalCode: "runner_process_unconfirmed" }), route: "xbb", message: /未能确认安全结束/ },
+    { name: "business-gateway-fatal", question: "集团9月商机质量", error: Object.assign(new Error("PRIVATE process details"), { fatalCode: "runner_gateway_closed" }), route: "xbb", message: /后台查询服务已进入安全保护/ },
+    { name: "general-model-fatal", question: "解释二分查找", error: Object.assign(new Error("PRIVATE token details"), { fatalCode: "app_server_disconnected" }), route: "general", message: /本轮回答已停止：与模型服务的连接已断开/ },
+    { name: "general-shared-runner-fatal", question: "解释二分查找", error: Object.assign(new Error("PRIVATE process details"), { fatalCode: "runner_isolation_failed" }), route: "general", message: /本轮回答已停止：后台查询的运行环境校验未通过/ },
+    { name: "unknown-fatal-code", question: "集团9月商机质量", error: Object.assign(new Error("PRIVATE error body"), { fatalCode: "PRIVATE invalid classification" }), route: "xbb", message: /经营分析未完成/ },
+    { name: "business-explicit-error-route", question: "解释二分查找", error: Object.assign(new Error("PRIVATE error body"), { routeMode: "xbb", fatalCode: "runner_isolation_failed" }), route: "xbb", message: /本次经营分析已停止/ },
+    { name: "general-explicit-error-route", question: "集团9月商机质量", error: Object.assign(new Error("PRIVATE error body"), { routeMode: "general", fatalCode: "app_server_disconnected" }), route: "general", message: /本轮回答已停止/ },
+    { name: "wrapped-fatal", question: "集团9月商机质量", error: new AgentTurnFailureError("PRIVATE wrapper", "xbb", { cause: Object.assign(new Error("PRIVATE inner"), { fatalCode: "runner_isolation_failed" }) }), route: "xbb", message: /运行环境校验未通过/ }
+  ];
+  for (const item of cases) {
+    const replies = [];
+    const statuses = [];
+    const message = fixture(item.name);
+    message.body.text.content = item.question;
+    await createLongConnectionHandler({
+      policy: { schemaVersion: "1.0", users: { "offline-test": { scope: "all" } } },
+      agent: { answer: async () => { throw item.error; } },
+      statusWriter: (value) => statuses.push(safeStatus(value))
+    }).handleMessage(message, {
+      replyStream: async (_frame, _streamId, content, finish) => { replies.push({ content, finish }); }
+    });
+    const final = replies.at(-1);
+    assert.equal(final.finish, true, item.name);
+    assert.match(final.content, item.message, item.name);
+    assert.doesNotMatch(final.content, /PRIVATE|通用推理链路|可直接继续|可以继续原问题|可原样继续/, item.name);
+    assert.match(final.content, /完整/, "恢复后必须要求完整问题，不能承诺丢失的上下文仍可继续");
+    if (item.route === "general") assert.doesNotMatch(final.content, /经营分析|公司、期间/);
+    const measured = statuses.find((value) => value.status === "request_measured");
+    assert.equal(measured.routeMode, item.route, item.name);
+    assert.equal(measured.outcome, "failed", item.name);
+    assert.ok(statuses.some((value) => value.status === "reply_completed"), item.name);
+  }
+  assert.match(operationalFailure(Object.assign(new Error("PRIVATE"), { fatalCode: "unknown" }), "xbb"), /后台服务发生异常/);
+  assert.doesNotMatch(operationalFailure(new Error("PRIVATE"), "xbb"), /服务正在恢复|已清理失效/,
+    "没有 fatal 依据的普通异常不得声称已经重启或清理会话");
+  return cases.length + 2;
+}
+
 async function run() {
   let now = 10;
   const metrics = createRequestMetrics({ now: () => now });
@@ -169,8 +213,15 @@ async function run() {
   assert.equal(lateAttempts, 1, "budget 到期时等待中的重试不得再开始");
   assert.match(formatQueryProgress({ months: ["2026-09"] }, { stage: "queued" }, {}), /尚未开始/);
   assert.match(formatQueryProgress({}, { stage: "query_started" }, {}), /已进入/);
+  for (const stage of ["aggregate_completed", "output_ready", "validating"]) {
+    const singleMonth = formatQueryProgress({ months: ["2026-09"] }, { stage }, {});
+    assert.match(singleMonth, /本月数据汇总已完成/);
+    assert.doesNotMatch(singleMonth, /跨月/);
+    assert.match(formatQueryProgress({ months: ["2026-08", "2026-09"] }, { stage }, {}), /跨月汇总已完成/);
+  }
   const delivery = await runDeliveryChecks();
-  process.stdout.write(`${JSON.stringify({ success: true, checks: delivery.checks + 11, synthetic: true })}\n`);
+  const failureRoutes = await runFailureRouteChecks();
+  process.stdout.write(`${JSON.stringify({ success: true, checks: delivery.checks + 11, failureRoutes, synthetic: true })}\n`);
 }
 
 if (require.main === module) run().catch((error) => { process.stderr.write(`${error.stack}\n`); process.exitCode = 1; });

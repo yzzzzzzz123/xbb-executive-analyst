@@ -687,12 +687,14 @@ foreach ($functionName in @(
     'ConvertTo-RunnerProcessCreationIdentity',
     'ConvertTo-RecoverySentinel',
     'Get-HealthyRunnerProcessSnapshot',
+    'New-RunnerObservationUncertainty',
     'ConvertTo-RunnerCimObservation',
     'Test-SameRunnerCimObservation',
     'ConvertTo-RunnerIsolationProcessProbe',
     'Get-RunnerIsolationCandidates',
     'Test-SameProcessIdentity',
     'Get-VerifiedRunnerProcessSnapshot',
+    'Get-StableRunnerIsolationObservation',
     'Remove-RunnerIsolationRunDirectories',
     'Remove-RunnerIsolationGatewayWorkDirectory',
     'Remove-RunnerIsolationMarkerAtomically',
@@ -1043,6 +1045,214 @@ try {
         } -HandleDisposer { } -VerificationDelay { } -NowProvider { $markerCreatedAt + 60000 } | Out-Null
     if (($script:newbornTerminationCalls -join ',') -cne '45112,45113' -or [IO.File]::Exists($newbornMarker.Path)) {
         throw 'A post-snapshot child was not independently re-snapshotted, handle-bound, and terminated.'
+    }
+
+    # Normal process exits can fall between independent CIM reads. A transient
+    # unreadable unrelated process must also require a fresh whole observation,
+    # never a guessed absence. These fixtures do not open or terminate handles.
+    $transientFailures = @()
+    foreach ($scenario in @('root-exited-between-reads', 'unrelated-row-became-unreadable')) {
+        $transientToken = if ($scenario -eq 'root-exited-between-reads') { ('4' * 63) + '1' } else { ('4' * 63) + '2' }
+        $transientCreation = ConvertTo-RunnerProcessCreationIdentity $preciseCreation.AddSeconds(1)
+        $transientRoot = [ordered]@{
+            pid = 45201; creationToken = [string]$transientCreation.Token; createdAtMs = [int64]$transientCreation.AtMs
+            executablePath = [IO.Path]::GetFullPath($powershellExecutable)
+        }
+        $transientMarker = New-RunnerIsolationTestMarker $transientToken $markerCreatedAt $transientRoot
+        $transientProcess = [pscustomobject]@{
+            Name = [IO.Path]::GetFileName($powershellExecutable); ExecutablePath = $powershellExecutable
+            CommandLine = Get-TestRunnerRootCommandLine $transientMarker $transientToken
+            CreationDate = $preciseCreation.AddSeconds(1); ProcessId = 45201; ParentProcessId = 1
+        }
+        $unreadableUnrelated = [pscustomobject]@{
+            Name = 'node.exe'; ExecutablePath = $null; CommandLine = $null
+            CreationDate = $preciseCreation.AddSeconds(2); ProcessId = 45202; ParentProcessId = 1
+        }
+        $script:transientWideCalls = 0; $script:transientDirectedCalls = 0
+        try {
+            $transientResult = Invoke-RunnerIsolationRecovery -MarkerDirectory $isolationTestRoot -ProjectRoot $projectRoot `
+                -IsolationToken $transientToken -ConfirmationOnly -SnapshotSentinel $snapshotSentinel `
+                -ProcessProvider {
+                    $script:transientWideCalls += 1
+                    if ($script:transientWideCalls -eq 1) {
+                        if ($scenario -eq 'root-exited-between-reads') { @($sentinelProcess, $transientProcess) }
+                        else { @($sentinelProcess, $unreadableUnrelated) }
+                    } else { @($sentinelProcess) }
+                } -RootProcessProvider { param([int]$TargetProcessId); $script:transientDirectedCalls += 1; @() } `
+                -HandleBinder { throw 'transient observation must not bind' } -TreeKiller { throw 'transient observation must not kill' } `
+                -HandleTerminator { throw 'transient observation must not terminate' } -HandleDisposer { } -VerificationDelay { } `
+                -NowProvider { $markerCreatedAt + 60000 }
+            if ($transientResult.markersRecovered -ne 0 -or $script:transientWideCalls -ne 4 -or
+                $script:transientDirectedCalls -ne 4 -or -not [IO.File]::Exists($transientMarker.Path) -or
+                -not [IO.Directory]::Exists($transientMarker.GatewayWorkDirectory)) {
+                throw 'Transient observation did not retain protected state and independently verify healthy double-zero.'
+            }
+        } catch {
+            $transientFailures += "${scenario}: $($_.Exception.Message)"
+        }
+    }
+    if ($transientFailures.Count -ne 0) { throw "Transient CIM observation regression: $($transientFailures -join '; ')" }
+
+    $script:observationMutationCalls = 0
+    $forbiddenObservationMutation = { $script:observationMutationCalls += 1; throw 'Read-only observation test attempted mutation.' }
+    foreach ($scenario in @('persistent-unreadable', 'shared-retry-budget', 'final-zero-restart')) {
+        $caseNumber = @('persistent-unreadable', 'shared-retry-budget', 'final-zero-restart').IndexOf($scenario) + 3
+        $observationToken = ('4' * 63) + [string]$caseNumber
+        $observationMarker = New-RunnerIsolationTestMarker $observationToken $markerCreatedAt
+        $script:observationWideCalls = 0; $script:observationZeroDelays = 0
+        $observationArgs = @{
+            MarkerDirectory = $isolationTestRoot; ProjectRoot = $projectRoot; IsolationToken = $observationToken
+            ConfirmationOnly = $true; SnapshotSentinel = $snapshotSentinel
+            ProcessProvider = {
+                $script:observationWideCalls += 1
+                $unreadable = $scenario -eq 'persistent-unreadable' -or
+                    ($scenario -eq 'shared-retry-budget' -and $script:observationWideCalls -in @(1, 3, 5)) -or
+                    ($scenario -eq 'final-zero-restart' -and $script:observationWideCalls -eq 3)
+                if ($unreadable) { @($sentinelProcess, $unreadableUnrelated) } else { @($sentinelProcess) }
+            }
+            HandleBinder = $forbiddenObservationMutation; TreeKiller = $forbiddenObservationMutation
+            HandleTerminator = $forbiddenObservationMutation; HandleDisposer = $forbiddenObservationMutation
+            RunDirectoryRemover = $forbiddenObservationMutation; GatewayWorkDirectoryRemover = $forbiddenObservationMutation
+            MarkerRemover = $forbiddenObservationMutation; VerificationDelay = { $script:observationZeroDelays += 1 }
+            NowProvider = { $markerCreatedAt + 60000 }
+        }
+        $observationFailed = $false
+        try { $observationResult = Invoke-RunnerIsolationRecovery @observationArgs } catch { $observationFailed = $true }
+        $expectedCalls = if ($scenario -eq 'persistent-unreadable') { 3 } else { 5 }
+        if ($script:observationWideCalls -ne $expectedCalls -or $script:observationMutationCalls -ne 0 -or
+            -not [IO.File]::Exists($observationMarker.Path) -or -not [IO.Directory]::Exists($observationMarker.GatewayWorkDirectory)) {
+            throw "CIM observation retry count, mutation or retained-state regression: $scenario"
+        }
+        if ($scenario -eq 'final-zero-restart') {
+            if ($observationFailed -or $observationResult.markersRecovered -ne 0 -or $script:observationZeroDelays -ne 2) {
+                throw 'Uncertainty during the final zero scan did not restart consecutive healthy verification.'
+            }
+        } elseif (-not $observationFailed) { throw "Persistent uncertainty did not fail closed: $scenario" }
+    }
+
+    # Sentinel failures, readable but malformed identity and suspicious token
+    # identity are not transient missing fields. They must fail on the first
+    # observation without consuming any retry or touching a process handle.
+    foreach ($scenario in @('empty-sentinel', 'malformed-readable-identity', 'token-wrong-entry', 'malformed-with-missing-field', 'unreadable-before-token-conflict')) {
+        $readableMalformed = [pscustomobject]@{
+            Name = 'node.exe'; ExecutablePath = if ($scenario -in @('malformed-readable-identity', 'malformed-with-missing-field')) { 'node.exe' } else { $nodeExecutable }
+            CommandLine = if ($scenario -eq 'malformed-with-missing-field') { $null } else { "`"$nodeExecutable`" `"C:\Other\not-runner.js`" --isolation-token $observationToken" }
+            CreationDate = $preciseCreation.AddSeconds(2); ProcessId = 45203; ParentProcessId = 1
+        }
+        $script:noRetryCalls = 0
+        $noRetryContext = [pscustomobject]@{ Remaining = 2; Clock = [Diagnostics.Stopwatch]::StartNew(); DeadlineMs = $null }
+        $noRetryMarker = Read-RunnerIsolationMarker $observationMarker.Path
+        $noRetryFailed = $false
+        try {
+            Get-StableRunnerIsolationObservation -ProcessProvider {
+                $script:noRetryCalls += 1
+                if ($scenario -eq 'empty-sentinel') { @() }
+                elseif ($scenario -eq 'unreadable-before-token-conflict') { @($sentinelProcess, $unreadableUnrelated, $readableMalformed) }
+                else { @($sentinelProcess, $readableMalformed) }
+            } -SnapshotSentinel $snapshotSentinel -Marker $noRetryMarker -NowAtMs ($markerCreatedAt + 60000) `
+                -RetryContext $noRetryContext | Out-Null
+        } catch { $noRetryFailed = $true }
+        if (-not $noRetryFailed -or $script:noRetryCalls -ne 1 -or $noRetryContext.Remaining -ne 2) {
+            throw "Non-transient identity uncertainty was retried: $scenario"
+        }
+    }
+
+    $rootConflictMarker = Read-RunnerIsolationMarker $transientMarker.Path
+    $rootConflictProcess = [pscustomobject]@{
+        Name = [IO.Path]::GetFileName($powershellExecutable); ExecutablePath = $powershellExecutable
+        CommandLine = Get-TestRunnerRootCommandLine $transientMarker $transientToken
+        CreationDate = $preciseCreation.AddSeconds(2); ProcessId = 45201; ParentProcessId = 1
+    }
+    $script:rootConflictCalls = 0
+    $rootConflictContext = [pscustomobject]@{ Remaining = 2; Clock = [Diagnostics.Stopwatch]::StartNew(); DeadlineMs = $null }
+    $rootConflictFailed = $false
+    try {
+        Get-StableRunnerIsolationObservation -ProcessProvider { $script:rootConflictCalls += 1; @($sentinelProcess, $rootConflictProcess) } `
+            -RootProcessProvider { param([int]$TargetProcessId); @() } -SnapshotSentinel $snapshotSentinel -Marker $rootConflictMarker `
+            -NowAtMs ($markerCreatedAt + 60000) -RetryContext $rootConflictContext | Out-Null
+    } catch { $rootConflictFailed = $true }
+    if (-not $rootConflictFailed -or $script:rootConflictCalls -ne 1 -or $rootConflictContext.Remaining -ne 2) {
+        throw 'A readable bound-root identity conflict was hidden by a concurrent presence change.'
+    }
+
+    foreach ($presenceMode in @('wide-only-root', 'directed-only-root')) {
+        $presenceRoot = [pscustomobject]@{
+            Name = [IO.Path]::GetFileName($powershellExecutable); ExecutablePath = $powershellExecutable
+            CommandLine = Get-TestRunnerRootCommandLine $transientMarker $transientToken
+            CreationDate = $preciseCreation.AddSeconds(1); ProcessId = 45201; ParentProcessId = 1
+        }
+        $wideConflict = [pscustomobject]@{
+            Name = 'node.exe'; ExecutablePath = $nodeExecutable
+            CommandLine = "`"$nodeExecutable`" `"C:\Other\wrong-entry.js`" --isolation-token $transientToken"
+            CreationDate = $preciseCreation.AddSeconds(2); ProcessId = 45204; ParentProcessId = 1
+        }
+        $script:presenceConflictCalls = 0
+        $presenceContext = [pscustomobject]@{ Remaining = 2; Clock = [Diagnostics.Stopwatch]::StartNew(); DeadlineMs = $null }
+        $presenceFailed = $false
+        try {
+            Get-StableRunnerIsolationObservation -ProcessProvider {
+                $script:presenceConflictCalls += 1
+                if ($presenceMode -eq 'wide-only-root') { @($sentinelProcess, $presenceRoot, $wideConflict) }
+                else { @($sentinelProcess, $wideConflict) }
+            } -RootProcessProvider {
+                param([int]$TargetProcessId)
+                if ($presenceMode -eq 'directed-only-root') { @($presenceRoot) } else { @() }
+            } -SnapshotSentinel $snapshotSentinel -Marker $rootConflictMarker `
+                -NowAtMs ($markerCreatedAt + 60000) -RetryContext $presenceContext | Out-Null
+        } catch { $presenceFailed = $true }
+        if (-not $presenceFailed -or $script:presenceConflictCalls -ne 1 -or $presenceContext.Remaining -ne 2) {
+            throw "Root presence uncertainty hid another readable wide-snapshot conflict: $presenceMode"
+        }
+    }
+
+    foreach ($rootObservationMode in @('readable-root-pair-conflict', 'directed-wrong-pid')) {
+        $wideReadableRoot = [pscustomobject]@{
+            Name = [IO.Path]::GetFileName($powershellExecutable); ExecutablePath = $powershellExecutable
+            CommandLine = Get-TestRunnerRootCommandLine $transientMarker $transientToken
+            CreationDate = $preciseCreation.AddSeconds(1); ProcessId = 45201; ParentProcessId = 1
+        }
+        $directedReadableRoot = [pscustomobject]@{
+            Name = [IO.Path]::GetFileName($powershellExecutable); ExecutablePath = $powershellExecutable
+            CommandLine = if ($rootObservationMode -eq 'directed-wrong-pid') { "`"$powershellExecutable`" -NoProfile" } else { $wideReadableRoot.CommandLine }
+            CreationDate = $preciseCreation.AddSeconds(1)
+            ProcessId = if ($rootObservationMode -eq 'directed-wrong-pid') { 45206 } else { 45201 }
+            ParentProcessId = 2
+        }
+        $script:rootObservationCalls = 0
+        $rootObservationContext = [pscustomobject]@{ Remaining = 2; Clock = [Diagnostics.Stopwatch]::StartNew(); DeadlineMs = $null }
+        $rootObservationFailed = $false
+        try {
+            Get-StableRunnerIsolationObservation -ProcessProvider {
+                $script:rootObservationCalls += 1
+                if ($script:rootObservationCalls -eq 1 -and $rootObservationMode -eq 'readable-root-pair-conflict') {
+                    @($sentinelProcess, $wideReadableRoot, $unreadableUnrelated)
+                } else { @($sentinelProcess) }
+            } -RootProcessProvider {
+                param([int]$TargetProcessId)
+                if ($script:rootObservationCalls -eq 1) { @($directedReadableRoot) } else { @() }
+            } -SnapshotSentinel $snapshotSentinel -Marker $rootConflictMarker `
+                -NowAtMs ($markerCreatedAt + 60000) -RetryContext $rootObservationContext | Out-Null
+        } catch { $rootObservationFailed = $true }
+        if (-not $rootObservationFailed -or $script:rootObservationCalls -ne 1 -or $rootObservationContext.Remaining -ne 2) {
+            throw "Readable directed-root conflict was hidden by transient uncertainty: $rootObservationMode"
+        }
+    }
+
+    # Deterministic monotonic-clock fixture: a fresh healthy sample arriving
+    # beyond the two-second retry budget is not accepted as timely recovery.
+    $script:retryClock = [pscustomobject]@{ ElapsedMilliseconds = 0 }
+    $clockContext = [pscustomobject]@{ Remaining = 2; Clock = $script:retryClock; DeadlineMs = $null }
+    $script:clockWideCalls = 0; $clockFailed = $false
+    try {
+        Get-StableRunnerIsolationObservation -ProcessProvider {
+            $script:clockWideCalls += 1
+            if ($script:clockWideCalls -eq 1) { @($sentinelProcess, $unreadableUnrelated) }
+            else { $script:retryClock.ElapsedMilliseconds = 2001; @($sentinelProcess) }
+        } -SnapshotSentinel $snapshotSentinel -Marker $noRetryMarker -NowAtMs ($markerCreatedAt + 60000) `
+            -RetryContext $clockContext | Out-Null
+    } catch { $clockFailed = $_.Exception.Message -eq 'Runner CIM observation retry budget expired.' }
+    if (-not $clockFailed -or $script:clockWideCalls -ne 2 -or $clockContext.Remaining -ne 1) {
+        throw 'Runner observation retry did not enforce the shared monotonic budget.'
     }
 
     # A healthy wide snapshot cannot claim zero while an independent root-PID
@@ -1817,4 +2027,4 @@ if ($watchdog -notmatch 'Invoke-VerifiedRunnerIsolationRecovery' -or
     throw 'Watchdog does not recover marker-bound runner trees before forced service-root termination.'
 }
 
-Write-Output ([ordered]@{ success = $true; checks = 103; launcher = 'direct-hidden-node+windowsHide-watchdog-child'; processTree = 'verified-handle-root+allowlisted-descendants+external-lease-watchdog'; upgradeRollback = 'disabled-owned-task-xml+product-wide-generation-health+runner-isolation-migration'; repetition = 'main-logon-only+watchdog-five-minute-infinite-duration'; watchdogProcessGuard = 'fixed-global-maintenance-mutex+fenced-product-root+exact-lease-identity+two-empty-snapshot-recovery'; uninstallProcessGuard = 'fixed-global-maintenance-mutex+unique-product-root+handle-tree+runner-isolation-recovery' } | ConvertTo-Json -Compress)
+Write-Output ([ordered]@{ success = $true; checks = 119; launcher = 'direct-hidden-node+windowsHide-watchdog-child'; processTree = 'verified-handle-root+allowlisted-descendants+external-lease-watchdog'; upgradeRollback = 'disabled-owned-task-xml+product-wide-generation-health+runner-isolation-migration'; repetition = 'main-logon-only+watchdog-five-minute-infinite-duration'; watchdogProcessGuard = 'fixed-global-maintenance-mutex+fenced-product-root+exact-lease-identity+two-empty-snapshot-recovery'; uninstallProcessGuard = 'fixed-global-maintenance-mutex+unique-product-root+handle-tree+runner-isolation-recovery'; observationRetry = 'two-shared-read-only-retries+monotonic-two-second-budget+consecutive-healthy-zero' } | ConvertTo-Json -Compress)

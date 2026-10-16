@@ -3,6 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { safeModelErrorCode } = require("../codex/model-error.js");
+const { safeFatalCode, safeIsolationReason } = require("../codex/fatal-error.js");
 const { safeRequestMetrics } = require("../observability/request-metrics.js");
 
 const ALLOWED_STATUSES = new Set([
@@ -28,6 +29,10 @@ function safeStatus(value) {
   if (status === "reconnecting" && Number.isInteger(value?.attempt)) result.attempt = value.attempt;
   const modelErrorCode = safeModelErrorCode(value?.modelErrorCode);
   if (["model_retrying", "turn_failed"].includes(status) && modelErrorCode !== null) result.modelErrorCode = modelErrorCode;
+  const fatalCode = safeFatalCode(value?.fatalCode);
+  if (status === "agent_failed" && fatalCode !== null) result.fatalCode = fatalCode;
+  const isolationReason = safeIsolationReason(value?.isolationReason);
+  if (status === "agent_failed" && fatalCode?.startsWith("runner_") && isolationReason !== null) result.isolationReason = isolationReason;
   if (["connection_stalled", "tool_completed", "tool_failed", "turn_completed", "turn_failed", "answer_recovered", "agent_warmed", "reply_completed"].includes(status)
       && Number.isInteger(value?.elapsedMs) && value.elapsedMs >= 0) result.elapsedMs = value.elapsedMs;
   return result;

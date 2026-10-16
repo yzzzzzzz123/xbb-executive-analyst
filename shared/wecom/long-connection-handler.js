@@ -3,6 +3,7 @@
 const crypto = require("node:crypto");
 const { performance } = require("node:perf_hooks");
 const { AgentTurnFailureError, AgentTurnTimeoutError, principalKeyFromUserId } = require("../codex/persistent-agent.js");
+const { safeFatalCode } = require("../codex/fatal-error.js");
 const { MAX_USER_QUESTION_BYTES } = require("../codex/context-policy.js");
 const { authorize, AccessDeniedError } = require("../security/access-control.js");
 const { routeSkill } = require("../rag/skill-router.js");
@@ -29,10 +30,34 @@ function extractQuestion(message) {
   return "";
 }
 
-function operationalFailure(error) {
+function operationalFailure(error, routeMode = "general") {
+  const failureRoute = ["xbb", "general"].includes(error?.routeMode) ? error.routeMode : routeMode;
+  const businessMode = failureRoute === "xbb";
+  const retryInstruction = businessMode
+    ? "恢复后请重新发送完整问题，并带上公司、期间等范围信息。"
+    : "恢复后请重新发送完整问题及必要条件。";
   if (error instanceof AccessDeniedError) return error.message;
-  if (error?.code === "REQUEST_DEADLINE_EXCEEDED") return "本次请求已到达从接收开始计算的处理时限，包含排队等待；已停止等待并请求取消本请求仍在进行的分析或查询，不会把迟到结果补发为新结论。可以继续原问题；若需要精确材料，系统会重新核实。";
+  if (error?.code === "REQUEST_DEADLINE_EXCEEDED") return "本次请求已到达从接收开始计算的处理时限，包含排队等待；已停止等待并请求取消本请求仍在进行的分析或查询，不会把迟到结果补发为新结论。请重新发送完整问题及范围，系统会重新核实；不要仅发送“继续”。";
   if (error?.code === "REQUEST_CANCELLED") return "本次请求已取消，不再发送它的迟到结果；其他请求不受本次取消影响。";
+  // 致命故障可能由共享 Agent 以普通 Error 拒绝，不一定经过 Turn Error
+  // 包装。只读取白名单分类，不匹配或转发上游异常正文；路由按本次请求判断。
+  const fatalCode = safeFatalCode(error?.fatalCode) || safeFatalCode(error?.cause?.fatalCode);
+  if (fatalCode !== null) {
+    const reason = {
+      runner_isolation_failed: "后台查询的运行环境校验未通过",
+      runner_process_unconfirmed: "后台查询未能确认安全结束",
+      runner_gateway_closed: "后台查询服务已进入安全保护",
+      app_server_transport: "与模型服务的通信发生异常",
+      app_server_protocol: "模型服务的通信响应异常",
+      app_server_disconnected: "与模型服务的连接已断开",
+      app_server_exited: "模型服务进程意外退出",
+      turn_start_failed: "模型分析任务未能启动",
+      thread_create_failed: "模型会话未能创建",
+      thread_resume_failed: "模型会话未能恢复或重建",
+      unknown: "后台服务发生异常"
+    }[fatalCode];
+    return `${businessMode ? "本次经营分析" : "本轮回答"}已停止：${reason}，服务正在恢复。${retryInstruction}`;
+  }
   if (error instanceof AgentTurnFailureError) {
     const message = {
       unauthorized: "机器人连接模型服务的登录已失效，暂时无法回答。请管理员在部署机器的 Windows 端重新登录 Codex 后恢复服务。",
@@ -45,14 +70,18 @@ function operationalFailure(error) {
     if (message) return message;
   }
   if (error instanceof AgentTurnTimeoutError) {
-    return error.routeMode === "xbb"
-      ? "本轮实时取数或推理超过时限，自动恢复流程已保护数据完整性并重置会话；没有输出不完整或陈旧数字。服务会从新 Thread 继续接收原问题，无需拆分主题。"
-      : "这个问题需要较长推理，本轮超过时限后系统已自动重置上下文，避免返回半截答案；可直接继续原问题。";
+    return businessMode
+      ? "本轮实时取数或推理超过时限，自动恢复流程已保护数据完整性并重置会话；没有输出不完整或陈旧数字。请重新发送完整问题、公司和期间，不要仅发送“继续”。"
+      : "这个问题需要较长推理，本轮超过时限后系统已自动重置上下文，避免返回半截答案；请重新发送完整问题及必要条件，不要仅发送“继续”。";
   }
-  if (error instanceof AgentTurnFailureError && error.routeMode === "xbb") {
-    return "本轮实时源或分析进程连续异常，系统已清理失效会话并交给看门狗恢复；没有用替代或陈旧数据拼答案。恢复后可原样继续，不需要缩小问题。";
+  if (error instanceof AgentTurnFailureError) {
+    return businessMode
+      ? "本轮经营分析未完成，可能需要看门狗恢复服务。恢复后请完整提供问题、公司和期间；此前上下文可能已失效，不要仅发送“继续”。"
+      : `本轮回答未完成，可能需要等待服务自动恢复。${retryInstruction}此前上下文可能已失效，不要仅发送“继续”。`;
   }
-  return "本轮通用推理链路异常，系统已清理失效上下文并进入自动恢复；可直接继续原问题。";
+  return businessMode
+    ? "本轮经营分析未完成，暂时没有可交付的结论。请提供完整问题、公司和期间后重试；此前上下文可能已失效，不要仅发送“继续”。"
+    : "本轮回答未完成，暂时没有可交付的结果。请提供完整问题及必要条件后重试；此前上下文可能已失效，不要仅发送“继续”。";
 }
 
 function defaultStreamId() {
@@ -425,9 +454,9 @@ function createLongConnectionHandler({
       } catch (error) {
         outcome = "failed";
         failureClass = error?.code === "REQUEST_DEADLINE_EXCEEDED" ? "deadline_exceeded" : error?.code === "REQUEST_CANCELLED" ? "cancelled" : error instanceof AgentTurnTimeoutError ? "analysis_timeout" : "analysis_failed";
-        answer = operationalFailure(error);
+        if (error?.routeMode === "xbb" || error?.routeMode === "general") routeMode = error.routeMode;
+        answer = operationalFailure(error, routeMode);
         if (previewAttempted) answer = `本轮未完成，之前显示的正文预览不是完整结果，请以本条状态为准。\n\n${answer}`;
-        if (error?.routeMode === "xbb") routeMode = "xbb";
       } finally {
         previewOpen = false;
         if (heartbeat) clearInterval(heartbeat);

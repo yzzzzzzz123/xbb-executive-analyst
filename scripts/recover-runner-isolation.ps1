@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
     [string]$MarkerDirectory,
@@ -258,6 +258,15 @@ function Get-HealthyRunnerProcessSnapshot([scriptblock]$ProcessProvider, $Snapsh
     return @($processes | Where-Object { [int]$_.ProcessId -ne [int]$SnapshotSentinel.ProcessId })
 }
 
+function New-RunnerObservationUncertainty([string]$Reason, [string]$Message) {
+    if ($Reason -notin @('cim_fields_unavailable', 'root_presence_changed')) {
+        throw 'Unknown runner observation uncertainty category.'
+    }
+    $observationError = [InvalidOperationException]::new($Message)
+    $observationError.Data['XbbRunnerObservationUncertainty'] = $Reason
+    return $observationError
+}
+
 function ConvertTo-RunnerCimObservation($Process) {
     if ($null -eq $Process) { throw 'Runner CIM observation is unavailable.' }
     try {
@@ -270,6 +279,18 @@ function ConvertTo-RunnerCimObservation($Process) {
     $executablePath = [string]$Process.ExecutablePath
     $commandLine = [string]$Process.CommandLine
     $creation = ConvertTo-RunnerProcessCreationIdentity $Process.CreationDate
+    # Missing fields do not erase a conflict that is already readable.
+    if ($processId -le 0 -or $parentProcessId -lt 0 -or $name -inotmatch '^(?:powershell|pwsh|node|nodew)\.exe$' -or
+        (-not [string]::IsNullOrWhiteSpace($executablePath) -and
+            (-not (Test-CanonicalWindowsPath $executablePath) -or
+             -not [IO.Path]::GetFileName($executablePath).Equals($name, [StringComparison]::OrdinalIgnoreCase))) -or
+        ($null -ne $Process.CreationDate -and $null -eq $creation)) {
+        throw 'Runner CIM process observation has a readable identity conflict.'
+    }
+    if ([string]::IsNullOrWhiteSpace($executablePath) -or
+        [string]::IsNullOrWhiteSpace($commandLine) -or $null -eq $Process.CreationDate) {
+        throw (New-RunnerObservationUncertainty 'cim_fields_unavailable' 'Runner CIM process fields are temporarily unavailable.')
+    }
     if ($processId -le 0 -or $parentProcessId -lt 0 -or
         $name -inotmatch '^(?:powershell|pwsh|node|nodew)\.exe$' -or
         -not (Test-CanonicalWindowsPath $executablePath) -or
@@ -305,7 +326,10 @@ function ConvertTo-RunnerIsolationProcessProbe($Process, $Marker, [int64]$NowAtM
         return [pscustomobject]@{ State = 'indeterminate'; Candidate = $null }
     }
     try { $observation = ConvertTo-RunnerCimObservation $Process } catch {
-        return [pscustomobject]@{ State = 'indeterminate'; Candidate = $null }
+        return [pscustomobject]@{
+            State = 'indeterminate'; Candidate = $null
+            ObservationUncertainty = [string]$_.Exception.Data['XbbRunnerObservationUncertainty']
+        }
     }
     $tokenPattern = '(?i)(?<![a-f0-9])' + [regex]::Escape($Marker.Token) + '(?![a-f0-9])'
     if (-not [regex]::IsMatch($observation.CommandLine, $tokenPattern)) {
@@ -347,39 +371,112 @@ function Get-VerifiedRunnerProcessSnapshot(
     if ($null -eq $RootProcessProvider) { throw 'Bound runner root requires an independent directed CIM provider.' }
     $targeted = @(& $RootProcessProvider ([int]$Marker.RootProcess.ProcessId))
     if ($targeted.Count -gt 1) { throw 'Directed runner-root CIM query returned multiple rows.' }
-    $wideRootRows = @($wide | Where-Object { [int]$_.ProcessId -eq [int]$Marker.RootProcess.ProcessId })
-    if ($targeted.Count -eq 0) {
-        if ($wideRootRows.Count -ne 0) { throw 'Wide and directed runner-root CIM snapshots disagree.' }
-        return $wide
+    if ($targeted.Count -eq 1 -and [int]$targeted[0].ProcessId -ne [int]$Marker.RootProcess.ProcessId) {
+        throw 'Directed runner-root CIM query returned an unexpected PID.'
     }
-    if ($wideRootRows.Count -ne 1) { throw 'Wide CIM snapshot omitted the directed runner root.' }
-    $targetObservation = ConvertTo-RunnerCimObservation $targeted[0]
-    $wideObservation = ConvertTo-RunnerCimObservation $wideRootRows[0]
-    if (-not (Test-SameRunnerCimObservation $targetObservation $wideObservation)) {
+    $wideRootRows = @($wide | Where-Object { [int]$_.ProcessId -eq [int]$Marker.RootProcess.ProcessId })
+    if ($wideRootRows.Count -gt 1) { throw 'Wide runner-root CIM snapshot contains duplicate identities.' }
+    # A root-presence race cannot hide a readable conflict elsewhere in wide.
+    # Defer only missing fields while all available hard evidence is checked.
+    $unavailableWideFields = $null
+    try { [void](Get-RunnerIsolationCandidates $wide $Marker $NowAtMs) } catch {
+        if ([string]$_.Exception.Data['XbbRunnerObservationUncertainty'] -ne 'cim_fields_unavailable') { throw }
+        $unavailableWideFields = $_.Exception
+    }
+    $unavailableRootFields = $null
+    $readableRootObservations = @()
+    foreach ($row in @($wideRootRows) + @($targeted)) {
+        try { $observedRoot = ConvertTo-RunnerCimObservation $row } catch {
+            if ([string]$_.Exception.Data['XbbRunnerObservationUncertainty'] -ne 'cim_fields_unavailable') { throw }
+            $unavailableRootFields = $_.Exception
+            continue
+        }
+        $readableRootObservations += $observedRoot
+        $rootIdentityMatches = [int]$observedRoot.ProcessId -eq [int]$Marker.RootProcess.ProcessId -and
+            [string]$observedRoot.CreationToken -ceq [string]$Marker.RootProcess.CreationToken -and
+            [string]$observedRoot.ExecutablePath -ieq [string]$Marker.RootProcess.ExecutablePath
+        $probe = ConvertTo-RunnerIsolationProcessProbe $row $Marker $NowAtMs
+        if ($rootIdentityMatches) {
+            if ($probe.State -ne 'alive' -or -not (Test-SameProcessIdentity $probe.Candidate $Marker.RootProcess)) {
+                throw 'Bound runner root command identity changed.'
+            }
+        } elseif ($probe.State -ne 'missing') {
+            throw 'Reused runner-root PID has a suspicious token or unreadable identity.'
+        }
+    }
+    if ($readableRootObservations.Count -eq 2 -and
+        -not (Test-SameRunnerCimObservation $readableRootObservations[0] $readableRootObservations[1])) {
         throw 'Wide and directed runner-root identities disagree.'
     }
-    $rootIdentityMatches = [int]$targetObservation.ProcessId -eq [int]$Marker.RootProcess.ProcessId -and
-        [string]$targetObservation.CreationToken -ceq [string]$Marker.RootProcess.CreationToken -and
-        [string]$targetObservation.ExecutablePath -ieq [string]$Marker.RootProcess.ExecutablePath
-    $probe = ConvertTo-RunnerIsolationProcessProbe $targeted[0] $Marker $NowAtMs
-    if ($rootIdentityMatches) {
-        if ($probe.State -ne 'alive' -or -not (Test-SameProcessIdentity $probe.Candidate $Marker.RootProcess)) {
-            throw 'Bound runner root command identity changed.'
+    if ($null -ne $unavailableRootFields) { throw $unavailableRootFields }
+    if ($null -ne $unavailableWideFields) { throw $unavailableWideFields }
+    if ($targeted.Count -eq 0) {
+        if ($wideRootRows.Count -eq 1) {
+            throw (New-RunnerObservationUncertainty 'root_presence_changed' 'Wide and directed runner-root CIM snapshots disagree.')
         }
-    } elseif ($probe.State -ne 'missing') {
-        throw 'Reused runner-root PID has a suspicious token or unreadable identity.'
+        return $wide
+    }
+    if ($wideRootRows.Count -eq 0) {
+        throw (New-RunnerObservationUncertainty 'root_presence_changed' 'Wide CIM snapshot omitted the directed runner root.')
     }
     return $wide
 }
 
 function Get-RunnerIsolationCandidates([object[]]$Processes, $Marker, [int64]$NowAtMs) {
     $candidates = @()
+    $unavailableFields = $false
     foreach ($process in $Processes) {
         $probe = ConvertTo-RunnerIsolationProcessProbe $process $Marker $NowAtMs
-        if ($probe.State -eq 'indeterminate') { throw 'A runner-window process identity is indeterminate.' }
+        if ($probe.State -eq 'indeterminate') {
+            if ($probe.PSObject.Properties.Name -contains 'ObservationUncertainty' -and
+                [string]$probe.ObservationUncertainty -eq 'cim_fields_unavailable') {
+                $unavailableFields = $true
+                continue
+            }
+            throw 'A runner-window process identity is indeterminate.'
+        }
         if ($probe.State -eq 'alive') { $candidates += $probe.Candidate }
     }
+    if (@($candidates | Group-Object ProcessId | Where-Object { $_.Count -ne 1 }).Count -ne 0) {
+        throw 'Runner candidate snapshot contains duplicate process identities.'
+    }
+    if ($unavailableFields) {
+        throw (New-RunnerObservationUncertainty 'cim_fields_unavailable' 'A runner-window CIM observation has unavailable identity fields.')
+    }
     return @($candidates)
+}
+
+function Get-StableRunnerIsolationObservation(
+    [scriptblock]$ProcessProvider,
+    [scriptblock]$RootProcessProvider,
+    $SnapshotSentinel,
+    $Marker,
+    [int64]$NowAtMs,
+    $RetryContext
+) {
+    $retried = $false
+    while ($true) {
+        try {
+            # Retry only this read-only observation group. No handle binding,
+            # termination or file cleanup is inside this retry boundary.
+            $snapshot = Get-VerifiedRunnerProcessSnapshot $ProcessProvider $RootProcessProvider $SnapshotSentinel $Marker $NowAtMs
+            $candidates = @(Get-RunnerIsolationCandidates $snapshot $Marker $NowAtMs)
+            if ($retried -and [int64]$RetryContext.Clock.ElapsedMilliseconds -ge [int64]$RetryContext.DeadlineMs) {
+                throw 'Runner CIM observation retry budget expired.'
+            }
+            return [pscustomobject]@{ Candidates = $candidates; Retried = $retried }
+        } catch {
+            $reason = [string]$_.Exception.Data['XbbRunnerObservationUncertainty']
+            if ($reason -notin @('cim_fields_unavailable', 'root_presence_changed') -or $RetryContext.Remaining -le 0) { throw }
+            $elapsed = [int64]$RetryContext.Clock.ElapsedMilliseconds
+            if ($null -eq $RetryContext.DeadlineMs) { $RetryContext.DeadlineMs = $elapsed + 2000 }
+            if ($elapsed -ge [int64]$RetryContext.DeadlineMs) { throw }
+            $RetryContext.Remaining -= 1
+            Start-Sleep -Milliseconds 50
+            if ([int64]$RetryContext.Clock.ElapsedMilliseconds -ge [int64]$RetryContext.DeadlineMs) { throw }
+            $retried = $true
+        }
+    }
 }
 
 function Test-SameProcessIdentity($Left, $Right) {
@@ -506,9 +603,15 @@ function Invoke-RunnerIsolationRecovery(
     foreach ($markerFile in $markerFiles) {
         $marker = Read-RunnerIsolationMarker $markerFile.FullName
         if ($marker.CreatedAtMs -gt ($nowAtMs + 5000)) { throw 'Runner isolation marker timestamp is in the future.' }
+        # All read-only scans for this marker share two extra observations and
+        # a monotonic two-second retry window. The caller's hard timeout stays
+        # unchanged; persistent uncertainty still keeps the marker protected.
+        $observationRetry = [pscustomobject]@{
+            Remaining = 2; Clock = [Diagnostics.Stopwatch]::StartNew(); DeadlineMs = $null
+        }
         for ($terminationRound = 0; $terminationRound -lt 32; $terminationRound += 1) {
-            $snapshot = Get-VerifiedRunnerProcessSnapshot $ProcessProvider $RootProcessProvider $SnapshotSentinel $marker $nowAtMs
-            $candidates = @(Get-RunnerIsolationCandidates $snapshot $marker $nowAtMs)
+            $observation = Get-StableRunnerIsolationObservation $ProcessProvider $RootProcessProvider $SnapshotSentinel $marker $nowAtMs $observationRetry
+            $candidates = @($observation.Candidates)
             if ($candidates.Count -eq 0) { break }
             if (@($candidates | Group-Object ProcessId | Where-Object { $_.Count -ne 1 }).Count -ne 0) {
                 throw 'Runner candidate snapshot contains duplicate process identities.'
@@ -552,13 +655,14 @@ function Invoke-RunnerIsolationRecovery(
             }
         }
 
-        $firstZeroSnapshot = Get-VerifiedRunnerProcessSnapshot $ProcessProvider $RootProcessProvider $SnapshotSentinel $marker $nowAtMs
-        $finalCandidates = @(Get-RunnerIsolationCandidates $firstZeroSnapshot $marker $nowAtMs)
-        if ($finalCandidates.Count -ne 0) { throw 'Strict runner process remains after isolation recovery.' }
-        & $VerificationDelay
-        $secondZeroSnapshot = Get-VerifiedRunnerProcessSnapshot $ProcessProvider $RootProcessProvider $SnapshotSentinel $marker $nowAtMs
-        $finalCandidates = @(Get-RunnerIsolationCandidates $secondZeroSnapshot $marker $nowAtMs)
-        if ($finalCandidates.Count -ne 0) { throw 'Strict runner process reappeared during isolation verification.' }
+        $healthyZeroCount = 0
+        while ($healthyZeroCount -lt 2) {
+            $observation = Get-StableRunnerIsolationObservation $ProcessProvider $RootProcessProvider $SnapshotSentinel $marker $nowAtMs $observationRetry
+            if ($observation.Retried) { $healthyZeroCount = 0 }
+            if (@($observation.Candidates).Count -ne 0) { throw 'Strict runner process remains or reappeared during isolation verification.' }
+            $healthyZeroCount += 1
+            if ($healthyZeroCount -lt 2) { & $VerificationDelay }
+        }
         if (-not $ConfirmationOnly) {
             $runDirectoriesRemoved += [int](& $RunDirectoryRemover $marker)
             [void](& $GatewayWorkDirectoryRemover $marker)

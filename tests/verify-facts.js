@@ -36,7 +36,9 @@ const {
   readRunnerIsolationMarker,
   recoverRunnerIsolation,
   recoverRunnerIsolationForTest,
-  runnerIsolationDirectory
+  runnerIsolationDirectory,
+  waitForRunnerIsolationBinding,
+  waitForRunnerIsolationBindingForTest
 } = require("../shared/xbb/runner-isolation.js");
 const {
   DEFAULT_MAX_CONCURRENT_QUERIES,
@@ -814,6 +816,145 @@ async function main() {
     for (const forbiddenKey of ["months", "domains", "company", "person", "credentials", "apiToken", "facts"]) {
       assert.equal(Object.hasOwn(markerPayload, forbiddenKey), false, `隔离标记不得保存 ${forbiddenKey}`);
     }
+
+    const bindingPid = 45220;
+    const boundPayload = {
+      ...markerPayload,
+      rootProcess: {
+        pid: bindingPid, creationToken: "639300000000000000", createdAtMs: markerPayload.createdAtMs + 1,
+        executablePath: path.join(isolationUnitRoot, "powershell.exe")
+      }
+    };
+    const boundJson = JSON.stringify(boundPayload);
+    const markerOpenError = (code, overrides = {}) => Object.assign(new Error("synthetic marker I/O"), {
+      code, syscall: "open", path: marker.markerPath, ...overrides
+    });
+    for (const transientCodes of [["ENOENT"], ["EBUSY"], ["ENOENT", "EBUSY"]]) {
+      let bindingReads = 0;
+      const bound = await waitForRunnerIsolationBindingForTest(marker, bindingPid, {
+        pollMs: 1, testOnlyNow: () => 0,
+        testOnlyReadFileSync: (requestedPath, encoding) => {
+          assert.equal(requestedPath, marker.markerPath);
+          assert.equal(encoding, "utf8");
+          const code = transientCodes[bindingReads++];
+          if (code) throw markerOpenError(code);
+          return boundJson;
+        }
+      });
+      assert.equal(bound.pid, bindingPid);
+      assert.equal(bindingReads, transientCodes.length + 1);
+    }
+
+    for (const failure of [
+      { name: "wrong-path", read: () => { throw markerOpenError("ENOENT", { path: `${marker.markerPath}.other` }); } },
+      { name: "wrong-syscall", read: () => { throw markerOpenError("ENOENT", { syscall: "read" }); } },
+      { name: "permission", read: () => { throw markerOpenError("EPERM"); } },
+      { name: "syntax", read: () => "{broken" },
+      { name: "contract", read: () => JSON.stringify({ ...boundPayload, company: "forbidden" }) },
+      { name: "identity", read: () => JSON.stringify({ ...boundPayload, rootProcess: { ...boundPayload.rootProcess, pid: bindingPid + 1 } }) }
+    ]) {
+      let bindingReads = 0;
+      await assert.rejects(waitForRunnerIsolationBindingForTest(marker, bindingPid, {
+        pollMs: 1, testOnlyNow: () => 0,
+        testOnlyReadFileSync: () => { bindingReads += 1; return failure.read(); }
+      }), (error) => error.code === RUNNER_ISOLATION_ERROR_CODE);
+      assert.equal(bindingReads, 1, `${failure.name} 不得当作原子替换暂态重试`);
+    }
+
+    for (const returnUnboundBetweenFailures of [false, true]) {
+      let bindingReads = 0;
+      let sharedBindingClockMs = 0;
+      await assert.rejects(waitForRunnerIsolationBindingForTest(marker, bindingPid, {
+        pollMs: 1, testOnlyNow: () => sharedBindingClockMs,
+        testOnlyReadFileSync: () => {
+          bindingReads += 1;
+          if (returnUnboundBetweenFailures && bindingReads === 2) {
+            sharedBindingClockMs = 25;
+            return JSON.stringify(markerPayload);
+          }
+          if (returnUnboundBetweenFailures && bindingReads >= 3) sharedBindingClockMs = 500;
+          throw markerOpenError("ENOENT");
+        }
+      }), (error) => error.code === RUNNER_ISOLATION_ERROR_CODE && error.cause.code === "ENOENT");
+      assert.equal(bindingReads, returnUnboundBetweenFailures ? 4 : 3,
+        "持久缺失只能增加两次读取，成功但未绑定不得重置共享次数");
+    }
+
+    for (const secondIoEpisode of [false, true]) {
+      let resumedBindingReads = 0;
+      let resumedBindingClockMs = 0;
+      const bound = await waitForRunnerIsolationBindingForTest(marker, bindingPid, {
+        pollMs: 1, testOnlyNow: () => resumedBindingClockMs,
+        testOnlyReadFileSync: () => {
+          resumedBindingReads += 1;
+          if (resumedBindingReads === 1) throw markerOpenError("ENOENT");
+          if (resumedBindingReads === 2) {
+            resumedBindingClockMs = 25;
+            return JSON.stringify(markerPayload);
+          }
+          resumedBindingClockMs = resumedBindingReads === 3 ? 500 : 510;
+          if (secondIoEpisode && resumedBindingReads === 3) throw markerOpenError("EBUSY");
+          return boundJson;
+        }
+      });
+      assert.equal(bound.pid, bindingPid);
+      assert.equal(resumedBindingReads, secondIoEpisode ? 4 : 3,
+        "健康未绑定marker应恢复原等待窗口；新的I/O异常episode只能使用余下共享次数");
+    }
+
+    let retryClockMs = 0;
+    let lateReadCount = 0;
+    await assert.rejects(waitForRunnerIsolationBindingForTest(marker, bindingPid, {
+      pollMs: 1, testOnlyNow: () => retryClockMs,
+      testOnlyReadFileSync: () => {
+        lateReadCount += 1;
+        if (lateReadCount === 1) throw markerOpenError("EBUSY");
+        retryClockMs = 251;
+        return boundJson;
+      }
+    }), (error) => error.code === RUNNER_ISOLATION_ERROR_CODE && error.cause.code === "EBUSY");
+    assert.equal(lateReadCount, 2, "超过250ms预算后读取成功也不能接受绑定");
+
+    let clockCalls = 0;
+    let lateScheduleReads = 0;
+    await assert.rejects(waitForRunnerIsolationBindingForTest(marker, bindingPid, {
+      pollMs: 1, testOnlyNow: () => ++clockCalls >= 5 ? 251 : 0,
+      testOnlyReadFileSync: () => { lateScheduleReads += 1; throw markerOpenError("ENOENT"); }
+    }), (error) => error.code === RUNNER_ISOLATION_ERROR_CODE && error.cause.code === "ENOENT");
+    assert.equal(lateScheduleReads, 1, "调度跨过250ms截止后不得再读取");
+
+    retryClockMs = 0;
+    let totalDeadlineReads = 0;
+    await assert.rejects(waitForRunnerIsolationBindingForTest(marker, bindingPid, {
+      timeoutMs: 100, pollMs: 1, testOnlyNow: () => retryClockMs,
+      testOnlyReadFileSync: () => {
+        totalDeadlineReads += 1;
+        if (totalDeadlineReads === 1) throw markerOpenError("ENOENT");
+        retryClockMs = 100;
+        return boundJson;
+      }
+    }), (error) => error.code === RUNNER_ISOLATION_ERROR_CODE && /安全时限/.test(error.message));
+    assert.equal(totalDeadlineReads, 2, "短暂重读预算不得延长原总截止或接受超时绑定");
+
+    for (const rejectedPayload of ["{broken", JSON.stringify({ ...boundPayload, rootProcess: { ...boundPayload.rootProcess, pid: bindingPid + 1 } })]) {
+      let postRetryReads = 0;
+      await assert.rejects(waitForRunnerIsolationBindingForTest(marker, bindingPid, {
+        pollMs: 1, testOnlyNow: () => 0,
+        testOnlyReadFileSync: () => {
+          postRetryReads += 1;
+          if (postRetryReads === 1) throw markerOpenError("ENOENT");
+          return rejectedPayload;
+        }
+      }), (error) => error.code === RUNNER_ISOLATION_ERROR_CODE);
+      assert.equal(postRetryReads, 2, "重读后仍须完整验证JSON和已启动PID");
+    }
+    let unauthorizedReadCalls = 0;
+    await assert.rejects(waitForRunnerIsolationBinding(marker, bindingPid, {
+      testOnlyNow: () => 0, testOnlyReadFileSync: () => { unauthorizedReadCalls += 1; return boundJson; }
+    }), /测试专用入口/);
+    assert.equal(unauthorizedReadCalls, 0, "生产入口不得接受读取或时钟替身");
+    assert.equal(readRunnerIsolationMarker(marker.markerPath).rootProcess, null,
+      "绑定重读测试不得修改、清理或伪造实际marker状态");
     clearRunnerIsolationMarker(marker);
     assert.equal(fs.existsSync(marker.markerPath), false);
     fs.rmSync(gatewayWorkDirectory, { recursive: true, force: true });
@@ -842,6 +983,19 @@ async function main() {
     assert.equal(recoveryInvocation.command, "powershell.exe");
     assert.equal(recoveryInvocation.args.includes("-IsolationToken"), false, "新代际启动恢复必须扫描全部无业务标记");
     assert.equal(recoveryInvocation.args[recoveryInvocation.args.indexOf("-MarkerDirectory") + 1], runnerIsolationDirectory(serviceLeasePath));
+    await assert.rejects(recoverRunnerIsolationForTest({
+      testOnlyPlatform: "win32", serviceLeasePath, projectRoot: path.resolve(__dirname, ".."),
+      isolationToken: fixedToken,
+      execFile: async (_command, _args, options) => {
+        assert.equal(options.timeout, 8000, "诊断分类不得延长隔离恢复硬截止");
+        throw Object.assign(new Error("private recovery error"), { code: "ETIMEDOUT" });
+      }
+    }), (error) => error.code === RUNNER_ISOLATION_ERROR_CODE && error.isolationReason === "recovery_timeout");
+    await assert.rejects(recoverRunnerIsolationForTest({
+      testOnlyPlatform: "win32", serviceLeasePath, projectRoot: path.resolve(__dirname, ".."),
+      isolationToken: fixedToken,
+      execFile: async () => { throw Object.assign(new Error("private buffer error"), { killed: true, code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" }); }
+    }), (error) => error.code === RUNNER_ISOLATION_ERROR_CODE && error.isolationReason === undefined);
     await assert.rejects(recoverRunnerIsolationForTest({
       testOnlyPlatform: "win32",
       serviceLeasePath,
@@ -1485,7 +1639,7 @@ async function main() {
     fs.rmSync(gatewayRoot, { recursive: true, force: true });
   }
 
-  process.stdout.write(`${JSON.stringify({ success: true, checks: 183, factPackSha256: pack.integrity.factPackSha256 })}\n`);
+  process.stdout.write(`${JSON.stringify({ success: true, checks: 203, factPackSha256: pack.integrity.factPackSha256 })}\n`);
 }
 
 main().catch((error) => {

@@ -13,6 +13,7 @@ const { acquireInstanceLock, releaseInstanceLock } = require("./instance-lock.js
 const { ServiceLease } = require("./service-lease.js");
 
 const DEFAULT_FATAL_EXIT_TIMEOUT_MS = 10000;
+const DEFAULT_FATAL_REPLY_DRAIN_TIMEOUT_MS = 8000;
 const DEFAULT_LIFECYCLE_CLEANUP_TIMEOUT_MS = 10000;
 const DEFAULT_STARTUP_TIMEOUT_MS = 90000;
 
@@ -196,6 +197,10 @@ function createBotService(config, runtime, options = {}) {
   const clock = options.clock || { setTimeout, clearTimeout };
   const connectionStallTimeoutMs = options.connectionStallTimeoutMs ?? DEFAULT_CONNECTION_STALL_TIMEOUT_MS;
   const fatalExitTimeoutMs = positiveBoundedTimeout(options.fatalExitTimeoutMs, DEFAULT_FATAL_EXIT_TIMEOUT_MS, 60 * 1000);
+  const fatalReplyDrainTimeoutMs = Math.min(
+    positiveBoundedTimeout(options.fatalReplyDrainTimeoutMs, DEFAULT_FATAL_REPLY_DRAIN_TIMEOUT_MS, 60 * 1000),
+    Math.max(1, Math.floor(fatalExitTimeoutMs * 0.8))
+  );
   const cleanupTimeoutMs = positiveBoundedTimeout(options.cleanupTimeoutMs, DEFAULT_LIFECYCLE_CLEANUP_TIMEOUT_MS, 60 * 1000);
   const exitProcess = options.exitProcess || ((code) => process.exit(code));
   const lease = options.lease || null;
@@ -224,6 +229,7 @@ function createBotService(config, runtime, options = {}) {
   let stopPromise = null;
   let fatalPromise = null;
   let exitRequested = false;
+  const inFlightMessages = new Set();
 
   function requestExit(code) {
     if (exitRequested) return;
@@ -256,12 +262,24 @@ function createBotService(config, runtime, options = {}) {
     connectionWatchdog?.unref?.();
   }
 
-  function stop() {
+  function stop({ drainMessages = false } = {}) {
     if (stopPromise) return stopPromise;
     stopped = true;
     authenticated = false;
     clearConnectionWatchdog();
     stopPromise = Promise.resolve().then(async () => {
+      if (drainMessages && inFlightMessages.size) {
+        // Agent fatal 已拒绝在途分析；先让 handler 发出最终失败说明，再断开
+        // 仍可用的企微连接。这里只等待已准入消息，且不延长 fatal 硬退出。
+        try {
+          await settleWithDeadline(
+            Promise.all([...inFlightMessages]),
+            fatalReplyDrainTimeoutMs,
+            "机器人最终状态交付超过收尾时限。",
+            clock
+          );
+        } catch { /* 回复挂起不能阻止断开、清理及新代际恢复。 */ }
+      }
       try { client.disconnect(); } catch { /* 传输层清理失败不能跳过 Agent/App Server 回收 */ }
       try {
         if (typeof runtime.close === "function") {
@@ -287,7 +305,7 @@ function createBotService(config, runtime, options = {}) {
     return stopPromise;
   }
 
-  function failService() {
+  function failService({ drainMessages = false } = {}) {
     if (fatalPromise) return fatalPromise;
     let hardExitTimer = null;
     if (options.exitOnFatal) {
@@ -295,7 +313,7 @@ function createBotService(config, runtime, options = {}) {
       // 看到确定的非零退出并启动新代际。
       hardExitTimer = clock.setTimeout(() => requestExit(1), fatalExitTimeoutMs);
     }
-    fatalPromise = stop()
+    fatalPromise = stop({ drainMessages })
       .catch(() => {})
       .finally(() => {
         if (hardExitTimer !== null) clock.clearTimeout(hardExitTimer);
@@ -333,15 +351,31 @@ function createBotService(config, runtime, options = {}) {
   });
   client.on("message", (frame) => {
     if (stopped) return;
-    Promise.resolve(runtime.handleMessage(frame, client))
-      .catch(() => writeStatus({ status: "message_failed", transport: "wecom-websocket" }));
+    // 先登记再同步准入：handleMessage 自身可能同步抛错或触发 fatal，不能在
+    // 它返回后才开始追踪，也不能通过延迟调用改变原有消息接管顺序。
+    let resolveHandled;
+    const handled = new Promise((resolve) => { resolveHandled = resolve; });
+    inFlightMessages.add(handled);
+    const settleMessage = (failed = false) => {
+      if (failed) writeStatus({ status: "message_failed", transport: "wecom-websocket" });
+      inFlightMessages.delete(handled);
+      resolveHandled();
+    };
+    try {
+      Promise.resolve(runtime.handleMessage(frame, client)).then(
+        () => settleMessage(),
+        () => settleMessage(true)
+      );
+    } catch {
+      settleMessage(true);
+    }
   });
 
   if (typeof runtime.onFatal === "function") {
-    runtime.onFatal(() => {
+    runtime.onFatal((event) => {
       if (stopped) return;
-      writeStatus({ status: "agent_failed", transport: "wecom-websocket" });
-      void failService();
+      writeStatus({ status: "agent_failed", transport: "wecom-websocket", fatalCode: event?.fatalCode, isolationReason: event?.isolationReason });
+      void failService({ drainMessages: true });
     });
   }
 
@@ -374,7 +408,7 @@ function createBotService(config, runtime, options = {}) {
         void failService();
       }
     },
-    stop
+    stop: () => stop()
   });
 }
 

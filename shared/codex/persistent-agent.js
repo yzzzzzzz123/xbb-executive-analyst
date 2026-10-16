@@ -31,6 +31,7 @@ const { CHART_AGENT_CONFIG, chartAgentContract } = require("./chart-agent-config
 const { ChartAgentTracker } = require("./chart-agent-tracker.js");
 const { VALIDATE_CHART_TOOL, validateChartPreview } = require("./chart-validation-tool.js");
 const { classifyModelError, safeModelErrorCode } = require("./model-error.js");
+const { classifyIsolationFailure, safeFatalCode, safeIsolationReason } = require("./fatal-error.js");
 const { buildVerifiedFallbackAnswer, falseTechnicalRefusalReason, hasUsableFacts } = require("./recovery-answer.js");
 const { GENERAL_RESPONSE_SCHEMA, WECOM_RESPONSE_SCHEMA, responseContractHash } = require("./response-contract.js");
 const { loadAgentState, saveAgentState } = require("./state-store.js");
@@ -368,7 +369,7 @@ class PersistentCodexAgent extends EventEmitter {
     this.queryXbb = options.queryXbb || toolGatewayFactory({
       projectRoot: this.projectRoot,
       serviceLeasePath: this.config.serviceLeasePath,
-      onIsolationFailure: () => this._fatal("销帮帮查询进程隔离状态失效，服务将自动重启。")
+      onIsolationFailure: (error) => this._fatal("销帮帮查询进程隔离状态失效，服务将自动重启。", "runner_isolation_failed", classifyIsolationFailure(error))
     });
   }
 
@@ -430,10 +431,10 @@ class PersistentCodexAgent extends EventEmitter {
           try { startupClient.reject(request.id, "经营分析工具请求处理失败。"); } catch {}
         });
       });
-      startupClient.on("transportError", () => this._fatal("Codex App Server 传输错误。"));
-      startupClient.on("protocolError", () => this._fatal("Codex App Server 协议错误。"));
-      startupClient.on("disconnected", () => { if (!this.closing) this._fatal("Codex App Server 连接已断开。"); });
-      startupHost.process.once("exit", () => { if (!this.closing) this._fatal("Codex App Server 进程已退出。"); });
+      startupClient.on("transportError", () => this._fatal("Codex App Server 传输错误。", "app_server_transport"));
+      startupClient.on("protocolError", () => this._fatal("Codex App Server 协议错误。", "app_server_protocol"));
+      startupClient.on("disconnected", () => { if (!this.closing) this._fatal("Codex App Server 连接已断开。", "app_server_disconnected"); });
+      startupHost.process.once("exit", () => { if (!this.closing) this._fatal("Codex App Server 进程已退出。", "app_server_exited"); });
       await startupClient.connect({ signal });
       this._assertStartupActive(signal);
       for (const [principalKey, stored] of Object.entries(this.state.threads)) {
@@ -1000,14 +1001,14 @@ class PersistentCodexAgent extends EventEmitter {
       if (session.active === active) {
         if (this._resolveVerifiedFallback(session, active, "turn_start_failed")) {
           this._invalidateThread(session, "turn_start_failed");
-          if (fatalTurnStartFailure) this._fatal("Codex App Server 连续无法启动 Turn。");
+          if (fatalTurnStartFailure) this._fatal("Codex App Server 连续无法启动 Turn。", "turn_start_failed");
           return;
         }
         this._finishActive(session, active);
         this._emit("activity", { status: "turn_failed", elapsedMs: Date.now() - active.startedAtMs, reason: "turn_start_failed" });
         if (turnStartFailureCandidate) this._invalidateThread(session, "turn_start_failed");
       }
-      if (fatalTurnStartFailure) this._fatal("Codex App Server 连续无法启动 Turn。");
+      if (fatalTurnStartFailure) this._fatal("Codex App Server 连续无法启动 Turn。", "turn_start_failed");
       throw routedTurnError(error, businessMode);
     }
   }
@@ -1211,7 +1212,7 @@ class PersistentCodexAgent extends EventEmitter {
         await this._startThread(session, lifecycle);
       } catch (error) {
         if (isRequestLifecycleError(error)) throw error;
-        this._fatal("Codex App Server 无法创建 Thread。");
+        this._fatal("Codex App Server 无法创建 Thread。", "thread_create_failed");
         throw error;
       }
       return;
@@ -1254,7 +1255,7 @@ class PersistentCodexAgent extends EventEmitter {
         await this._startThread(session, lifecycle);
       } catch (error) {
         if (isRequestLifecycleError(error)) throw error;
-        this._fatal("Codex App Server 无法恢复或重建 Thread。");
+        this._fatal("Codex App Server 无法恢复或重建 Thread。", "thread_resume_failed");
         throw error;
       }
     }
@@ -1471,7 +1472,9 @@ class PersistentCodexAgent extends EventEmitter {
 
   _fatalOnRunnerTermination(error) {
     if (![PROCESS_TREE_UNCONFIRMED_CODE, GATEWAY_FAIL_CLOSED_CODE, RUNNER_ISOLATION_ERROR_CODE].includes(error?.code)) return false;
-    this._fatal("销帮帮查询网关已进入隔离保护状态，服务将自动重启。");
+    const fatalCode = error.code === PROCESS_TREE_UNCONFIRMED_CODE ? "runner_process_unconfirmed"
+      : error.code === GATEWAY_FAIL_CLOSED_CODE ? "runner_gateway_closed" : "runner_isolation_failed";
+    this._fatal("销帮帮查询网关已进入隔离保护状态，服务将自动重启。", fatalCode, classifyIsolationFailure(error));
     return true;
   }
 
@@ -2006,9 +2009,12 @@ class PersistentCodexAgent extends EventEmitter {
     if (text) await this._notifyProgress(session, text);
   }
 
-  _fatal(message) {
+  _fatal(message, fatalCode = "unknown", isolationReason = null) {
     if (this.closing || this.fatalError) return;
     this.fatalError = new Error(message);
+    this.fatalError.fatalCode = safeFatalCode(fatalCode) || "unknown";
+    const safeReason = this.fatalError.fatalCode.startsWith("runner_") ? safeIsolationReason(isolationReason) : null;
+    if (safeReason !== null) this.fatalError.isolationReason = safeReason;
     this.started = false;
     if (this.startupController && !this.startupController.signal.aborted) {
       this.startupController.abort(this.fatalError);
@@ -2022,7 +2028,8 @@ class PersistentCodexAgent extends EventEmitter {
       this._invalidateThread(session, "agent_fatal");
       this._finishActive(session, active);
     }
-    this._emit("fatal", { message });
+    this._emit("fatal", { message, fatalCode: this.fatalError.fatalCode,
+      ...(safeReason !== null ? { isolationReason: safeReason } : {}) });
   }
 
   async close() {

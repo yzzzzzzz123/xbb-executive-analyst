@@ -729,6 +729,149 @@ function frame(messageId, userId, msgtype, body) {
   await disconnectFailureService.stop();
   assert.equal(disconnectFailureRuntimeClosed, 1, "SDK disconnect 失败不能跳过 Agent/App Server 关闭");
 
+  const fatalReplyClient = new FakeClient();
+  const fatalReplyEvents = [];
+  const fatalReplyStatuses = [];
+  let rejectFatalAnswer;
+  let acknowledgeFatalReply;
+  let triggerReplyFatal;
+  let fatalReplyMessageCalls = 0;
+  const fatalReplyAck = new Promise((resolve) => { acknowledgeFatalReply = resolve; });
+  fatalReplyClient.disconnect = () => {
+    fatalReplyClient.disconnected = true;
+    fatalReplyEvents.push("disconnect");
+  };
+  fatalReplyClient.replyStream = async (_frame, _streamId, content, finish) => {
+    if (fatalReplyClient.disconnected) throw new Error("synthetic transport already disconnected");
+    if (finish) {
+      fatalReplyEvents.push("final_started");
+      assert.ok(content.trim(), "fatal 后仍必须提供可阅读的最终说明");
+      await fatalReplyAck;
+      assert.equal(fatalReplyClient.disconnected, false, "最终回复 ACK 前不得主动断开企微连接");
+      fatalReplyEvents.push("final_ack");
+    }
+  };
+  const fatalReplyHandler = createLongConnectionHandler({
+    policy,
+    agent: { answer: () => new Promise((_, reject) => { rejectFatalAnswer = reject; }) },
+    statusWriter: (value) => fatalReplyStatuses.push(value)
+  });
+  const fatalReplyService = createBotService(config, {
+    handleMessage: (...args) => { fatalReplyMessageCalls += 1; return fatalReplyHandler.handleMessage(...args); },
+    onFatal: (listener) => { triggerReplyFatal = listener; },
+    close: async () => { fatalReplyEvents.push("runtime_close"); }
+  }, {
+    clientFactory: () => fatalReplyClient,
+    statusWriter: (value) => fatalReplyStatuses.push(value)
+  });
+  fatalReplyService.start();
+  fatalReplyClient.emit("authenticated");
+  fatalReplyClient.emit("message", frame("fatal-final-reply", "boss", "text", { text: { content: "你好" } }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(typeof rejectFatalAnswer, "function");
+  rejectFatalAnswer(new Error("synthetic app server closed"));
+  triggerReplyFatal({ fatalCode: "app_server_disconnected" });
+  fatalReplyClient.emit("message", frame("fatal-new-message", "boss", "text", { text: { content: "继续" } }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(fatalReplyMessageCalls, 1, "fatal 收尾期间立即停止新消息准入");
+  assert.deepEqual(fatalReplyEvents, ["final_started"]);
+  assert.equal(fatalReplyStatuses.find((value) => value.status === "agent_failed")?.fatalCode, "app_server_disconnected");
+  acknowledgeFatalReply();
+  await fatalReplyService.stop();
+  assert.deepEqual(fatalReplyEvents, ["final_started", "final_ack", "disconnect", "runtime_close"]);
+  assert.equal(fatalReplyStatuses.some((value) => value.status === "reply_completed"), true);
+  assert.equal(fatalReplyStatuses.some((value) => ["text_delivery_failed", "message_failed"].includes(value.status)), false);
+
+  const synchronousFatalClient = new FakeClient();
+  const synchronousFatalEvents = [];
+  let triggerSynchronousFatal;
+  synchronousFatalClient.disconnect = () => {
+    synchronousFatalClient.disconnected = true;
+    synchronousFatalEvents.push("disconnect");
+  };
+  const synchronousFatalService = createBotService(config, {
+    handleMessage: () => {
+      triggerSynchronousFatal({ fatalCode: "app_server_exited" });
+      return Promise.resolve().then(() => {
+        assert.equal(synchronousFatalClient.disconnected, false, "handler 返回前同步触发 fatal 也必须被收尾追踪");
+        synchronousFatalEvents.push("final_ack");
+      });
+    },
+    onFatal: (listener) => { triggerSynchronousFatal = listener; },
+    close: async () => { synchronousFatalEvents.push("runtime_close"); }
+  }, { clientFactory: () => synchronousFatalClient, statusWriter: () => {} });
+  synchronousFatalService.start();
+  synchronousFatalClient.emit("authenticated");
+  synchronousFatalClient.emit("message", frame("sync-fatal", "boss", "text", { text: { content: "你好" } }));
+  await synchronousFatalService.stop();
+  assert.deepEqual(synchronousFatalEvents, ["final_ack", "disconnect", "runtime_close"]);
+
+  const synchronousThrowClient = new FakeClient();
+  const synchronousThrowStatuses = [];
+  const synchronousThrowService = createBotService(config, {
+    handleMessage: () => { throw new Error("synthetic synchronous message failure"); },
+    close: async () => {}
+  }, { clientFactory: () => synchronousThrowClient, statusWriter: (value) => synchronousThrowStatuses.push(value.status) });
+  synchronousThrowService.start();
+  assert.doesNotThrow(() => synchronousThrowClient.emit("message", frame("sync-throw", "boss", "text", { text: { content: "你好" } })));
+  assert.equal(synchronousThrowStatuses.filter((value) => value === "message_failed").length, 1);
+  await synchronousThrowService.stop();
+
+  const hangingReplyClock = new FakeClock();
+  const hangingReplyClient = new FakeClient();
+  const hangingReplyExitCodes = [];
+  let triggerHangingReplyFatal;
+  let hangingReplyCloseCalls = 0;
+  let hangingReplyMessageCalls = 0;
+  const hangingReplyService = createBotService(config, {
+    handleMessage: () => { hangingReplyMessageCalls += 1; return new Promise(() => {}); },
+    onFatal: (listener) => { triggerHangingReplyFatal = listener; },
+    close: () => { hangingReplyCloseCalls += 1; return new Promise(() => {}); }
+  }, {
+    clientFactory: () => hangingReplyClient,
+    clock: hangingReplyClock,
+    fatalReplyDrainTimeoutMs: 20,
+    fatalExitTimeoutMs: 100,
+    cleanupTimeoutMs: 200,
+    exitOnFatal: true,
+    exitProcess: (code) => hangingReplyExitCodes.push(code),
+    statusWriter: () => {}
+  });
+  hangingReplyService.start();
+  hangingReplyClient.emit("authenticated");
+  hangingReplyClient.emit("message", frame("hanging-final", "boss", "text", { text: { content: "你好" } }));
+  triggerHangingReplyFatal({ fatalCode: "app_server_disconnected" });
+  hangingReplyClient.emit("message", frame("hanging-new-message", "boss", "text", { text: { content: "继续" } }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(hangingReplyMessageCalls, 1);
+  assert.equal(hangingReplyClient.disconnected, false);
+  const fireHangingTimer = (delay) => {
+    const found = [...hangingReplyClock.timers].find(([, timer]) => timer.delay === delay);
+    assert.ok(found, `缺少 ${delay}ms 硬截止计时器`);
+    hangingReplyClock.timers.delete(found[0]);
+    found[1].callback();
+  };
+  fireHangingTimer(20);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(hangingReplyClient.disconnected, true, "最终回复永久挂起也必须在有界收尾后断开");
+  assert.equal(hangingReplyCloseCalls, 1);
+  fireHangingTimer(100);
+  assert.deepEqual(hangingReplyExitCodes, [1], "收尾及清理挂起不得延长原 fatal 硬退出");
+  fireHangingTimer(200);
+  await assert.rejects(hangingReplyService.stop(), /runtime 清理超过硬截止/);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(hangingReplyExitCodes, [1], "迟到的清理路径不得重复退出");
+
+  const ordinaryStopClient = new FakeClient();
+  const ordinaryStopService = createBotService(config, {
+    handleMessage: () => new Promise(() => {}),
+    close: async () => {}
+  }, { clientFactory: () => ordinaryStopClient, statusWriter: () => {} });
+  ordinaryStopService.start();
+  ordinaryStopClient.emit("message", frame("ordinary-stop-pending", "boss", "text", { text: { content: "你好" } }));
+  await ordinaryStopService.stop();
+  assert.equal(ordinaryStopClient.disconnected, true, "普通 stop 保持直接断开语义，不等待挂起的 handler");
+
   const stoppedEventClient = new FakeClient();
   let rejectLateConnect;
   stoppedEventClient.connect = () => new Promise((_, reject) => { rejectLateConnect = reject; });
@@ -808,7 +951,7 @@ function frame(messageId, userId, msgtype, body) {
   let stalledServiceStopped;
   const stalledStopped = new Promise((resolve) => { stalledServiceStopped = resolve; });
   const stalledService = createBotService(config, {
-    handleMessage: async () => {},
+    handleMessage: () => new Promise(() => {}),
     close: async () => { stalledRuntimeClosed += 1; }
   }, {
     clientFactory: () => stalledClient,
@@ -820,6 +963,7 @@ function frame(messageId, userId, msgtype, body) {
     onStopped: () => stalledServiceStopped()
   });
   stalledService.start();
+  stalledClient.emit("message", frame("connection-stalled-pending", "boss", "text", { text: { content: "你好" } }));
   stalledClient.emit("reconnecting", 1);
   stalledClient.emit("reconnecting", 2);
   assert.equal(stalledClock.timers.size, 1);
@@ -883,6 +1027,32 @@ function frame(messageId, userId, msgtype, body) {
   assert.equal(Object.hasOwn(safeStatus({ status: "turn_failed", modelErrorCode: "private token" }), "modelErrorCode"), false);
   assert.equal(safeStatus({ status: "model_retrying", modelErrorCode: "connection_failed" }).modelErrorCode, "connection_failed");
   assert.equal(safeStatus({ status: "model_responding" }).status, "model_responding");
+  const safeFatalFailure = safeStatus({ status: "agent_failed", fatalCode: "app_server_disconnected", message: "private", error: "secret" });
+  assert.deepEqual(Object.keys(safeFatalFailure), ["at", "status", "transport", "fatalCode"]);
+  assert.equal(safeFatalFailure.fatalCode, "app_server_disconnected");
+  assert.equal(Object.hasOwn(safeStatus({ status: "agent_failed", fatalCode: "private token" }), "fatalCode"), false);
+  assert.equal(Object.hasOwn(safeStatus({ status: "turn_failed", fatalCode: "app_server_disconnected" }), "fatalCode"), false);
+  const { classifyIsolationFailure } = require("../shared/codex/fatal-error.js");
+  for (const [failure, expected] of [
+    [{ message: "runner 隔离标记无法读取。", cause: { code: "ENOENT", syscall: "open", path: "private-path" } }, "marker_open_missing"],
+    [{ message: "runner 隔离标记无法读取。", cause: { code: "EBUSY", syscall: "open", path: "private-path" } }, "marker_open_busy"],
+    [{ message: "runner 隔离标记无法读取。", cause: { code: "EPERM", syscall: "open" } }, "marker_invalid"],
+    [{ code: "ETIMEDOUT" }, "recovery_timeout"],
+    [{ killed: true, code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" }, "unknown"],
+    [{ cause: { isolationReason: "recovery_timeout", message: "private" } }, "recovery_timeout"],
+    [{ cause: { stderr: "Wide and directed runner-root CIM snapshots disagree. private" } }, "snapshot_disagreement"],
+    [{ cause: { stderr: "A runner-window process identity is indeterminate. private" } }, "snapshot_unreadable"],
+    [{ cause: { stderr: "CIM runner snapshot omitted the recovery sentinel. private" } }, "snapshot_untrusted"],
+    [{ message: "private", isolationReason: "private token" }, "unknown"]
+  ]) assert.equal(classifyIsolationFailure(failure), expected);
+  const cyclicFailure = new Error("private");
+  cyclicFailure.cause = cyclicFailure;
+  assert.equal(classifyIsolationFailure(cyclicFailure), "unknown");
+  const safeIsolationFailure = safeStatus({ status: "agent_failed", fatalCode: "runner_isolation_failed", isolationReason: "snapshot_unreadable", stderr: "secret", cause: cyclicFailure });
+  assert.deepEqual(Object.keys(safeIsolationFailure), ["at", "status", "transport", "fatalCode", "isolationReason"]);
+  assert.equal(safeIsolationFailure.isolationReason, "snapshot_unreadable");
+  assert.equal(Object.hasOwn(safeStatus({ status: "agent_failed", fatalCode: "runner_isolation_failed", isolationReason: "private token" }), "isolationReason"), false);
+  assert.equal(Object.hasOwn(safeStatus({ status: "agent_failed", fatalCode: "app_server_disconnected", isolationReason: "snapshot_unreadable" }), "isolationReason"), false);
   assert.throws(() => safeStatus({ status: "unknown" }), /未知机器人状态/);
 
   const statusRoot = fs.mkdtempSync(path.join(os.tmpdir(), "xbb-ready-status-test-"));

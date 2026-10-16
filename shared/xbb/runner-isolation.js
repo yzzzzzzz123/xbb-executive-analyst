@@ -5,6 +5,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { performance } = require("node:perf_hooks");
 const util = require("node:util");
 
 const execFile = util.promisify(childProcess.execFile);
@@ -20,10 +21,13 @@ const CHILD_SCRIPT_RELATIVE_PATHS = Object.freeze([
 ]);
 const QUERY_SCRIPT_RELATIVE_PATH = path.join("skills", "xbb-executive-analyst", "scripts", "query-xbb.ps1");
 const DEFAULT_BIND_TIMEOUT_MS = 10 * 1000;
+const MAX_BIND_READ_RETRIES = 2;
+const BIND_READ_RETRY_BUDGET_MS = 250;
 const RUN_ROOT_RELATIVE_PATH = path.join("Codex", "xbb-executive-analyst", "runs");
 const GATEWAY_WORK_ROOT_RELATIVE_PATH = path.join("Codex", "xbb-executive-analyst", "bot-runs");
 const GATEWAY_WORK_DIRECTORY_PATTERN = /^request-[A-Za-z0-9_-]{6,64}$/;
 const TEST_ONLY_PLATFORM_CAPABILITY = Symbol("xbb-runner-isolation-test-only-platform-capability");
+const TEST_ONLY_BINDING_CAPABILITY = Symbol("xbb-runner-isolation-test-only-binding-capability");
 
 function isolationError(message, cause) {
   const error = new Error(message, cause ? { cause } : undefined);
@@ -144,8 +148,12 @@ function validateRootProcess(value) {
 }
 
 function readRunnerIsolationMarker(markerPath) {
+  return readRunnerIsolationMarkerWithReader(markerPath, fs.readFileSync);
+}
+
+function readRunnerIsolationMarkerWithReader(markerPath, readFileSync) {
   let payload;
-  try { payload = JSON.parse(fs.readFileSync(markerPath, "utf8")); } catch (error) { throw isolationError("runner 隔离标记无法读取。", error); }
+  try { payload = JSON.parse(readFileSync(markerPath, "utf8")); } catch (error) { throw isolationError("runner 隔离标记无法读取。", error); }
   try {
     const expectedKeys = ["childScriptPaths", "createdAtMs", "gatewayWorkDirectory", "projectRoot", "queryScriptPath", "rootProcess", "runRoot", "schemaVersion", "service", "token"];
     if (!payload || typeof payload !== "object" || Array.isArray(payload)
@@ -217,32 +225,81 @@ function clearRunnerIsolationMarker(marker) {
   try { fs.rmSync(markerPath, { force: true }); } catch (error) { throw isolationError("runner 隔离标记无法清理。", error); }
 }
 
-function waitForRunnerIsolationBinding(marker, expectedPid, options = {}) {
+function waitForRunnerIsolationBinding(marker, expectedPid, options = {}, testOnlyCapability) {
   if (!Number.isInteger(expectedPid) || expectedPid <= 0) return Promise.reject(isolationError("runner 根进程 PID 无效。"));
+  const injected = Object.hasOwn(options, "testOnlyReadFileSync") || Object.hasOwn(options, "testOnlyNow");
+  if (injected && (testOnlyCapability !== TEST_ONLY_BINDING_CAPABILITY
+      || typeof options.testOnlyReadFileSync !== "function" || typeof options.testOnlyNow !== "function")) {
+    return Promise.reject(isolationError("runner 绑定测试注入只能通过测试专用入口使用。"));
+  }
+  const readMarker = injected
+    ? (markerPath) => readRunnerIsolationMarkerWithReader(markerPath, options.testOnlyReadFileSync)
+    : readRunnerIsolationMarker;
+  const now = injected ? options.testOnlyNow : () => performance.now();
   const timeoutMs = Number.isInteger(options.timeoutMs) && options.timeoutMs > 0 ? Math.min(options.timeoutMs, 60000) : DEFAULT_BIND_TIMEOUT_MS;
   const pollMs = Number.isInteger(options.pollMs) && options.pollMs > 0 ? Math.min(options.pollMs, 1000) : 25;
-  const startedAt = Date.now();
+  const deadline = now() + timeoutMs;
+  let retryDeadline = null;
+  let remainingReadRetries = MAX_BIND_READ_RETRIES;
+  let lastReadError = null;
   return new Promise((resolve, reject) => {
+    const rejectExpired = (atMs) => {
+      if (atMs >= deadline) {
+        reject(isolationError("runner 未在安全时限内绑定根进程身份。"));
+        return true;
+      }
+      if (retryDeadline !== null && atMs >= retryDeadline) {
+        reject(lastReadError);
+        return true;
+      }
+      return false;
+    };
     const inspect = () => {
+      if (rejectExpired(now())) return;
       try {
-        const payload = readRunnerIsolationMarker(marker.markerPath);
+        const payload = readMarker(marker.markerPath);
+        if (rejectExpired(now())) return;
         if (payload.rootProcess) {
           if (payload.rootProcess.pid !== expectedPid) throw isolationError("runner 根进程 PID 与已启动进程不一致。");
           resolve(payload.rootProcess);
           return;
         }
+        // A complete, valid unbound marker ends this I/O-error episode.
+        // Resume the original binding window without restoring retry count.
+        retryDeadline = null;
+        lastReadError = null;
       } catch (error) {
-        reject(error?.code === RUNNER_ISOLATION_ERROR_CODE ? error : isolationError("runner 根进程绑定校验失败。", error));
-        return;
+        // File.Replace can briefly make this exact marker unavailable on
+        // Windows. Retry only its open, never parsing, layout or identity.
+        const cause = error?.cause;
+        const retryable = error?.code === RUNNER_ISOLATION_ERROR_CODE
+          && (cause?.code === "ENOENT" || cause?.code === "EBUSY")
+          && cause?.syscall === "open" && typeof cause?.path === "string"
+          && cause.path === marker.markerPath;
+        if (!retryable || remainingReadRetries <= 0) {
+          reject(error?.code === RUNNER_ISOLATION_ERROR_CODE ? error : isolationError("runner 根进程绑定校验失败。", error));
+          return;
+        }
+        const atMs = now();
+        if (rejectExpired(atMs)) return;
+        if (retryDeadline === null) retryDeadline = atMs + BIND_READ_RETRY_BUDGET_MS;
+        remainingReadRetries -= 1;
+        lastReadError = error;
       }
-      if (Date.now() - startedAt >= timeoutMs) {
-        reject(isolationError("runner 未在安全时限内绑定根进程身份。"));
-        return;
-      }
-      setTimeout(inspect, pollMs);
+      const atMs = now();
+      if (rejectExpired(atMs)) return;
+      setTimeout(inspect, Math.min(pollMs, deadline - atMs, (retryDeadline ?? Infinity) - atMs));
     };
     inspect();
   });
+}
+
+function waitForRunnerIsolationBindingForTest(marker, expectedPid, options = {}) {
+  return waitForRunnerIsolationBinding(marker, expectedPid, {
+    ...options,
+    testOnlyReadFileSync: options.testOnlyReadFileSync || fs.readFileSync,
+    testOnlyNow: options.testOnlyNow || (() => performance.now())
+  }, TEST_ONLY_BINDING_CAPABILITY);
 }
 
 function parseRecoveryResult(stdout) {
@@ -290,6 +347,7 @@ async function recoverRunnerIsolation(options = {}, testOnlyCapability) {
   if (isolationToken !== undefined && !ISOLATION_TOKEN_PATTERN.test(String(isolationToken || ""))) {
     throw isolationError("runner 隔离恢复 token 格式无效。", new Error("invalid isolation token"));
   }
+  const recoveryStartedAt = performance.now();
   try {
     const args = [
       "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
@@ -315,7 +373,11 @@ async function recoverRunnerIsolation(options = {}, testOnlyCapability) {
     return options.confirmationOnly === true ? Object.freeze({ ...parsed, status: "confirmed" }) : parsed;
   } catch (error) {
     if (error?.code === RUNNER_ISOLATION_ERROR_CODE) throw error;
-    throw isolationError("runner 隔离恢复未能确认安全状态，机器人本轮启动已关闭。", error);
+    const failure = isolationError("runner 隔离恢复未能确认安全状态，机器人本轮启动已关闭。", error);
+    if (error?.code === "ETIMEDOUT" || (error?.killed === true && performance.now() - recoveryStartedAt >= timeoutMs)) {
+      failure.isolationReason = "recovery_timeout";
+    }
+    throw failure;
   }
 }
 
@@ -346,5 +408,6 @@ module.exports = {
   recoverRunnerIsolation,
   recoverRunnerIsolationForTest,
   runnerIsolationDirectory,
-  waitForRunnerIsolationBinding
+  waitForRunnerIsolationBinding,
+  waitForRunnerIsolationBindingForTest
 };

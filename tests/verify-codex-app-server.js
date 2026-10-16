@@ -469,6 +469,25 @@ class FakeAppServerClient extends EventEmitter {
         queryXbb: options.queryXbb || (async () => readyPerformancePack())
       });
     };
+    for (const [eventName, fatalCode] of [
+      ["transportError", "app_server_transport"],
+      ["protocolError", "app_server_protocol"],
+      ["disconnected", "app_server_disconnected"],
+      ["exit", "app_server_exited"]
+    ]) {
+      const diagnosticClient = new FakeAppServerClient();
+      const diagnosticAgent = isolatedAgent(`fatal-code-${eventName}`, diagnosticClient);
+      const diagnosticEvents = [];
+      diagnosticAgent.on("fatal", (event) => diagnosticEvents.push(event));
+      await diagnosticAgent.start();
+      const emitter = eventName === "exit" ? diagnosticAgent.host.process : diagnosticClient;
+      emitter.emit(eventName, new Error("private upstream error body"));
+      diagnosticClient.emit("disconnected");
+      assert.equal(diagnosticEvents.length, 1, "致命故障只记录第一个原因");
+      assert.equal(diagnosticEvents[0].fatalCode, fatalCode);
+      assert.doesNotMatch(JSON.stringify(diagnosticEvents), /private upstream/);
+      await diagnosticAgent.close();
+    }
     fs.rmSync(statePath, { force: true });
     const agent = new PersistentCodexAgent(config, {
       hostFactory: { start: async () => fakeHost },
@@ -1488,6 +1507,9 @@ class FakeAppServerClient extends EventEmitter {
     await nextImmediate();
     assert.equal(isolationCallbackSettlements, 1, "隔离失败回调不得双结算活动请求");
     assert.equal(isolationCallbackEvents.length, 1);
+    assert.equal(isolationCallbackEvents[0].fatalCode, "runner_isolation_failed");
+    assert.equal(isolationCallbackAgent.fatalError.fatalCode, "runner_isolation_failed", "handler 必须收到白名单故障分类");
+    assert.equal(isolationCallbackEvents[0].isolationReason, "unknown");
     assert.equal(isolationCallbackAgent.started, false);
     await isolationCallbackAgent.close();
 
@@ -1518,6 +1540,7 @@ class FakeAppServerClient extends EventEmitter {
     await nextImmediate();
     assert.equal(fatalPrefetchSettlements, 1, "预取 fatal 不得双结算原请求");
     assert.equal(fatalPrefetchEvents.length, 1);
+    assert.equal(fatalPrefetchEvents[0].fatalCode, "runner_gateway_closed");
     assert.equal(fatalPrefetchAgent.started, false);
     assert.equal(fatalPrefetchClient.startTurnCalls.length, 0);
     await fatalPrefetchAgent.close();
@@ -1556,6 +1579,7 @@ class FakeAppServerClient extends EventEmitter {
     await nextImmediate();
     assert.equal(fatalDynamicSettlements, 1, "动态工具 fatal 不得双结算原请求");
     assert.equal(fatalDynamicEvents.length, 1);
+    assert.equal(fatalDynamicEvents[0].fatalCode, "runner_process_unconfirmed");
     assert.equal(fatalDynamicAgent.started, false);
     assert.equal(fatalDynamicClient.responses.some((response) => response.id === 904), false, "fatal 后不得向失效 Turn 回写工具结果");
     await fatalDynamicAgent.close();
@@ -1610,6 +1634,7 @@ class FakeAppServerClient extends EventEmitter {
     );
     assert.equal(failingClient.startTurnCalls.length, 2);
     assert.equal(fatalEvents.length, 1);
+    assert.equal(fatalEvents[0].fatalCode, "turn_start_failed");
     assert.equal(failingAgent.started, false);
     await failingAgent.close();
 

@@ -5,6 +5,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { PersistentCodexAgent, principalKeyFromUserId } = require("../shared/codex/persistent-agent.js");
 const { readCodexVersion, verifyCodexChatGptLogin } = require("../shared/codex/runtime.js");
+const { classifyIsolationFailure } = require("../shared/codex/fatal-error.js");
 
 function elapsed(startedAtMs) {
   return Date.now() - startedAtMs;
@@ -73,9 +74,11 @@ async function runSmoke() {
           ["recovery_timeout", /进程树回收超过硬截止/],
           ["recovery_failure", /隔离恢复未能确认/]
         ].filter(([, pattern]) => pattern.test(raw)).map(([name]) => name);
-        causes.push({ categories, timedOut: cause.code === "ETIMEDOUT" || cause.killed === true });
+        const ioCode = new Set(["ENOENT", "EPERM", "EACCES", "EBUSY", "EIO", "ETIMEDOUT"]).has(cause.code) ? cause.code : undefined;
+        const ioOperation = new Set(["open", "read", "rename", "unlink"]).has(cause.syscall) ? cause.syscall : undefined;
+        causes.push({ categories, timedOut: cause.code === "ETIMEDOUT", ioCode, ioOperation });
       }
-      process.stdout.write(`${JSON.stringify({ diagnostic: "query_failure", causes })}\n`);
+      process.stdout.write(`${JSON.stringify({ diagnostic: "query_failure", isolationReason: classifyIsolationFailure(error), causes })}\n`);
       throw error;
     }
     queryTrace.push({ metrics: args[0].metrics, domains: args[0].domains, date: args[0].date, formNames: Object.keys(pack.provenance?.formIds || {}) });

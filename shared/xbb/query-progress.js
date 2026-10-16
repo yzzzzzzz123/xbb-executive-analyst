@@ -105,7 +105,7 @@ function formatQueryProgress(input, rawEvent, access) {
     case "aggregate_completed":
     case "output_ready":
     case "validating":
-      return `${header}\n数据进度：跨月汇总已完成\n正在校验：实时只读来源、隐私字段和完整性哈希`;
+      return `${header}\n数据进度：${total > 1 ? "跨月汇总" : "本月数据汇总"}已完成\n正在校验：实时只读来源、隐私字段和完整性哈希`;
     case "query_ready":
       return `${header}\n数据已就绪：${total} 个月完整，并通过隐私与完整性校验\n正在分析：${focus}\n下一步：生成老板结论并选择最合适的图表`;
     default:
