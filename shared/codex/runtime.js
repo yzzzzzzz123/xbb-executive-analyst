@@ -4,6 +4,7 @@ const childProcess = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { applyProviderEnvironment, readProviderProfile } = require("./model-provider.js");
 
 function sanitizeCodexEnvironment(source = process.env, config = {}) {
   const allowed = [
@@ -34,11 +35,12 @@ function sanitizeCodexEnvironment(source = process.env, config = {}) {
       result[key] = proxy.origin;
     }
   }
-  return result;
+  return applyProviderEnvironment(result, config);
 }
 
 function resolveCodexInvocation(config = {}, options = {}) {
-  const override = options.codexCommand || config.codexCommand;
+  const override = options.codexCommand || (process.platform !== "win32" && config.inferenceProvider === "ppio"
+    ? readProviderProfile(config).codex_command : config.codexCommand);
   if (override) {
     if (!path.isAbsolute(override)) throw new Error("XBB_CODEX_COMMAND 必须是绝对路径。");
     if (/\.(?:cmd|bat)$/i.test(override)) throw new Error("XBB_CODEX_COMMAND 必须指向 codex.exe 或 codex.js，不能使用 cmd/bat 包装脚本。");
@@ -57,7 +59,7 @@ function resolveCodexInvocation(config = {}, options = {}) {
     if (fs.existsSync(executable)) return { command: executable, argsPrefix: [] };
     const javascriptEntry = path.join(packageRoot, "bin", "codex.js");
     if (fs.existsSync(javascriptEntry)) return { command: process.execPath, argsPrefix: [javascriptEntry] };
-    throw new Error("未找到本机 Codex CLI。请先安装 Codex 并完成 ChatGPT 登录。");
+    throw new Error("未找到本机 Codex CLI。请先安装 Codex 并配置派欧云模型连接。");
   }
   return { command: "codex", argsPrefix: [] };
 }
@@ -73,13 +75,9 @@ function runCodexMetadataCommand(invocation, args, options = {}) {
   return `${result.stdout || ""}\n${result.stderr || ""}`.trim();
 }
 
-function verifyCodexChatGptLogin(config = {}, options = {}) {
-  const invocation = options.invocation || resolveCodexInvocation(config, options);
-  const statusText = runCodexMetadataCommand(invocation, ["login", "status"], { ...options, codexProxyUrl: config.codexProxyUrl });
-  if (!/Logged in using ChatGPT/i.test(statusText)) {
-    throw new Error("本机 Codex 当前不是 ChatGPT 登录模式；本机器人不读取独立模型 API Key。");
-  }
-  return Object.freeze({ mode: "chatgpt" });
+function verifyModelProvider(config = {}) {
+  readProviderProfile(config);
+  return Object.freeze({ mode: "ppio" });
 }
 
 function readCodexVersion(config = {}, options = {}) {
@@ -94,5 +92,5 @@ module.exports = {
   readCodexVersion,
   resolveCodexInvocation,
   sanitizeCodexEnvironment,
-  verifyCodexChatGptLogin
+  verifyModelProvider
 };

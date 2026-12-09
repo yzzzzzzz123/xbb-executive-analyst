@@ -561,9 +561,9 @@ class FakeAppServerClient extends EventEmitter {
     assert.equal(fakeClient.startTurnCalls[1].params.outputSchema.properties.chart.type, "null");
     assert.equal(Object.hasOwn(fakeClient.startTurnCalls[1].params.outputSchema.properties.chart, "anyOf"), false);
     assert.match(fakeClient.startTurnCalls[1].params.input[0].text, /chart 固定为 null/);
-    assert.equal(agent.sessions.get(principal).active.timeoutMs, 900000);
-    assert.equal(agent.sessions.get(principal).active.totalTimeoutMs, 900000);
-    assert.ok(agent.sessions.get(principal).active.absoluteTimeout);
+    assert.equal(agent.sessions.get(principal).active.timeoutMs, undefined);
+    assert.equal(agent.sessions.get(principal).active.totalTimeoutMs, undefined);
+    assert.equal(agent.sessions.get(principal).active.absoluteTimeout, undefined);
     assert.equal(loadAgentState(statePath).threads[principal].turnInProgress, true);
     fakeClient.emit("serverRequest", {
       id: 76,
@@ -632,8 +632,8 @@ class FakeAppServerClient extends EventEmitter {
     assert.equal(modelActivities.at(-1).modelErrorCode, "unauthorized", "最终错误必须保留上游固定类别");
     assert.equal(modelErrorAgent.sessions.get(modelPrincipal).threadId, null, "失败 Thread 必须清理，登录恢复后才能重新创建");
     assert.equal(loadAgentState(modelErrorAgent.statePath).threads[modelPrincipal], undefined);
-    assert.equal(failedActive.timeout, null);
-    assert.equal(failedActive.absoluteTimeout, null);
+    assert.equal(failedActive.timeout, undefined);
+    assert.equal(failedActive.absoluteTimeout, undefined);
     const afterLoginAnswer = modelErrorAgent.answer({ question: "你好", access, principalKey: modelPrincipal });
     await nextImmediate();
     assert.equal(modelErrorClient.startTurnCalls.at(-1).params.threadId, "thread-2");
@@ -661,11 +661,13 @@ class FakeAppServerClient extends EventEmitter {
     assert.match(fakeClient.startTurnCalls[2].params.input[0].text, /本轮 query_xbb 实时预取事实包/);
     assert.equal(fakeClient.startTurnCalls[2].params.effort, "none");
     assert.deepEqual(fakeClient.startTurnCalls[2].params.sandboxPolicy, { type: "readOnly", networkAccess: false });
-    assert.equal(fakeClient.startTurnCalls[2].params.outputSchema.properties.chart.anyOf.length, 9);
+    assert.deepEqual(fakeClient.startTurnCalls[2].params.outputSchema.properties.chart.anyOf.map((variant) => variant.type), ["null", "object"]);
+    assert.deepEqual(fakeClient.startTurnCalls[2].params.outputSchema.properties.chart.anyOf[1].properties.type.enum, ["validated"],
+      "Native final delivery must reference the chart validator instead of regenerating all seven chart grammars");
     assert.match(fakeClient.startTurnCalls[2].params.input[0].text, /业绩与收入结构/);
-    assert.equal(agent.sessions.get(principal).active.timeoutMs, 30000);
-    assert.equal(agent.sessions.get(principal).active.totalTimeoutMs, 20 * 60 * 1000, "业务生成预算与端到端绝对预算必须分离");
-    assert.ok(agent.sessions.get(principal).active.absoluteTimeout);
+    assert.equal(agent.sessions.get(principal).active.timeoutMs, undefined);
+    assert.equal(agent.sessions.get(principal).active.totalTimeoutMs, undefined);
+    assert.equal(agent.sessions.get(principal).active.absoluteTimeout, undefined);
     fakeClient.emit("serverRequest", {
       id: 77,
       method: "item/tool/call",
@@ -682,18 +684,25 @@ class FakeAppServerClient extends EventEmitter {
     assert.match(progress.join("\n"), /正在分析：2026年9月/);
     assert.match(progress.join("\n"), /已完成 0\/1/);
     assert.match(progress.join("\n"), /数据已就绪/);
-    fakeClient.childThreads.set("child-chart", { parentThreadId: "thread-1", model: "gpt-6-astra", reasoningEffort: "ultra", forkedFromId: null });
+    fakeClient.childThreads.set("child-chart", { parentThreadId: "thread-1", model: "deepseek-v4-1-flash", reasoningEffort: "low", forkedFromId: null });
     const chartActivity = (kind) => fakeClient.emit("notification", { method: "item/completed", params: { threadId: "thread-1", turnId: "turn-3",
       item: { type: "subAgentActivity", id: `native-${kind}`, agentThreadId: "child-chart", kind } } });
     chartActivity("started");
-    assert.equal(agent.sessions.get(principal).active.timeout, null, "子 Agent 分析暂停主模型生成预算");
-    assert.ok(agent.sessions.get(principal).active.absoluteTimeout, "子 Agent 不延长业务绝对截止");
+    assert.equal(agent.sessions.get(principal).active.timeout, undefined);
+    assert.equal(agent.sessions.get(principal).active.absoluteTimeout, undefined);
     fakeClient.emit("serverRequest", { id: 78, method: "item/tool/call", params: { threadId: "child-chart", turnId: "child-turn", tool: "query_xbb", arguments: {} } });
     await nextImmediate();
     assert.ok(fakeClient.responses.find((response) => response.id === 78).error, "图表子 Agent 不能自行取业务事实");
     const reviewedSpec = { type: "bar", title: "公司排名 13800138000", subtitle: "MTD", insight: "公司A业绩高于公司B", note: "", valueFormat: "money", unit: "", categories: ["公司A", "公司B"], series: [{ name: "业绩", values: [123, 80] }] };
     await agent._handleServerRequest({ id: 79, method: "item/tool/call", params: { threadId: "child-chart", turnId: "child-turn", tool: "validate_xbb_chart", arguments: { spec: { ...reviewedSpec, unit: "元" } } } });
     assert.equal(fakeClient.responses.find((response) => response.id === 79).result.success, false, "金额单位格式错误必须在子 Agent 内可修正");
+    const invalidChartFeedback = JSON.parse(fakeClient.responses.find((response) => response.id === 79).result.contentItems[0].text);
+    assert.equal(invalidChartFeedback.status, "invalid");
+    assert.deepEqual(invalidChartFeedback.repairSchema.properties.type.enum, ["bar"]);
+    assert.deepEqual(invalidChartFeedback.repairSchema.properties.findings.items.required, ["relation", "subject", "baseline"]);
+    assert.deepEqual(invalidChartFeedback.repairSchema.properties.findings.items.properties.subject.required, ["series", "category", "axis"]);
+    assert.equal(invalidChartFeedback.repairSchema.additionalProperties, false);
+    assert.doesNotMatch(JSON.stringify(invalidChartFeedback), /13800138000|公司A|公司B/);
     assert.equal(agent.sessions.get(principal).active.validatedCharts.size, 0);
     await agent._handleServerRequest({ id: 80, method: "item/tool/call", params: { threadId: "child-chart", turnId: "child-turn", tool: "validate_xbb_chart", arguments: { spec: reviewedSpec } } });
     const reviewed = fakeClient.responses.find((response) => response.id === 80).result;
@@ -702,7 +711,40 @@ class FakeAppServerClient extends EventEmitter {
     const reviewedReference = JSON.parse(reviewed.contentItems[0].text).chart;
     assert.equal(reviewedReference.type, "validated");
     chartActivity("completed");
-    assert.ok(agent.sessions.get(principal).active.timeout);
+    fakeClient.childThreads.set("child-chart", { ...fakeClient.childThreads.get("child-chart"), id: "child-chart",
+      turns: [{ status: "completed", items: [{ type: "agentMessage", phase: "final_answer",
+        text: JSON.stringify({ analysis: [], coverage: [], chart: reviewedSpec, limitations: [] }) }] }] });
+    await agent._handleServerRequest({ id: 801, method: "item/tool/call", params: { threadId: "thread-1", turnId: "turn-3",
+      tool: "validate_xbb_chart_from_agent", arguments: { agentThreadId: "child-chart" } } });
+    const directResult = fakeClient.responses.find((response) => response.id === 801).result;
+    assert.equal(directResult.success, true, "Parent can validate the original native child chart without copying its numbers");
+    assert.equal(directResult.contentItems[1].type, "inputImage");
+    assert.equal(queryCalls.length, 1, "Reading an authorized chart result must not issue any CRM query");
+    await agent._handleServerRequest({ id: 802, method: "item/tool/call", params: { threadId: "thread-1", turnId: "turn-3",
+      tool: "validate_xbb_chart_from_agent", arguments: { agentThreadId: "another-customer-child" } } });
+    const foreignResult = fakeClient.responses.find((response) => response.id === 802).result;
+    assert.equal(foreignResult.success, false);
+    assert.equal(JSON.parse(foreignResult.contentItems[0].text).repairSchema, null);
+    await agent._handleServerRequest({ id: 803, method: "item/tool/call", params: { threadId: "thread-1", turnId: "turn-3",
+      tool: "validate_xbb_chart_from_agent", arguments: { agentThreadId: "child-chart", spec: reviewedSpec } } });
+    assert.equal(fakeClient.responses.find((response) => response.id === 803).result.success, false, "A source reference cannot smuggle a replacement chart");
+    await agent._handleServerRequest({ id: 804, method: "item/tool/call", params: { threadId: "child-chart", turnId: "child-turn",
+      tool: "validate_xbb_chart_from_agent", arguments: { agentThreadId: "child-chart" } } });
+    assert.ok(fakeClient.responses.find((response) => response.id === 804).error, "Only the owning parent may retrieve a native child result");
+    const sourceChild = fakeClient.childThreads.get("child-chart");
+    fakeClient.childThreads.set("child-chart", { ...sourceChild, turns: [{ status: "completed", items: [{ type: "agentMessage",
+      phase: "final_answer", text: JSON.stringify({ chart: { ...reviewedSpec, unit: "元" } }) }] }] });
+    await agent._handleServerRequest({ id: 805, method: "item/tool/call", params: { threadId: "thread-1", turnId: "turn-3",
+      tool: "validate_xbb_chart_from_agent", arguments: { agentThreadId: "child-chart" } } });
+    const originalInvalid = JSON.parse(fakeClient.responses.find((response) => response.id === 805).result.contentItems[0].text);
+    assert.equal(originalInvalid.status, "invalid", "Native source lookup must not waive unit and arithmetic validation");
+    assert.deepEqual(originalInvalid.repairSchema.properties.type.enum, ["bar"]);
+    assert.match(originalInvalid.action, /不要再次读取.*validate_xbb_chart/);
+    await agent._handleServerRequest({ id: 806, method: "item/tool/call", params: { threadId: "thread-1", turnId: "turn-3",
+      tool: "validate_xbb_chart", arguments: { spec: reviewedSpec } } });
+    assert.equal(fakeClient.responses.find((response) => response.id === 806).result.success, true, "Concrete source errors retain the full-spec correction path");
+    fakeClient.childThreads.set("child-chart", sourceChild);
+    assert.equal(agent.sessions.get(principal).active.timeout, undefined);
     fakeClient.complete("thread-1", "turn-3", JSON.stringify({
       answer: "9月集团业绩排名结论（MTD）。",
       chart: reviewedReference
@@ -1584,34 +1626,22 @@ class FakeAppServerClient extends EventEmitter {
     assert.equal(fatalDynamicClient.responses.some((response) => response.id === 904), false, "fatal 后不得向失效 Turn 回写工具结果");
     await fatalDynamicAgent.close();
 
-    const timeoutClient = new FakeAppServerClient();
-    let releaseInterrupt;
-    timeoutClient.interruptTurn = async (threadId, turnId) => {
-      timeoutClient.interruptTurnCalls.push({ threadId, turnId });
-      await new Promise((resolve) => { releaseInterrupt = resolve; });
-      return {};
-    };
-    const timeoutAgent = isolatedAgent("timeout-race", timeoutClient);
-    const timeoutActivities = [];
-    timeoutAgent.on("activity", (value) => timeoutActivities.push(value));
-    await timeoutAgent.start();
-    const timeoutPrincipal = principalKeyFromUserId("timeout-user", access);
-    const timeoutAnswer = timeoutAgent.answer({ question: "你好", access, principalKey: timeoutPrincipal, messageId: "timeout-race" });
-    const timeoutRejected = assert.rejects(timeoutAnswer, /超时/);
-    await nextImmediate();
-    const timeoutSession = timeoutAgent.sessions.get(timeoutPrincipal);
-    const timeoutActive = timeoutSession.active;
-    const timeoutOperation = timeoutAgent._timeoutTurn(timeoutSession, timeoutActive);
-    await timeoutRejected;
-    await nextImmediate();
-    timeoutClient.complete("thread-1", "turn-1", JSON.stringify({ answer: "抢在中断确认前正常完成。", chart: null }));
-    releaseInterrupt();
-    await timeoutOperation;
-    assert.equal(timeoutSession.turnCount, 0, "超时后的迟到完成不能复活或推进旧Turn");
-    assert.equal(timeoutSession.threadId, null);
-    assert.equal(timeoutActivities.some((value) => value.status === "context_invalidated"), true);
-    assert.equal(timeoutActivities.some((value) => value.status === "turn_failed"), true);
-    await timeoutAgent.close();
+    const waitingClient = new FakeAppServerClient();
+    const waitingAgent = isolatedAgent("unbounded-generation", waitingClient, {
+      config: { generalTurnTimeoutMs: 10, generalTotalTimeoutMs: 10 }
+    });
+    await waitingAgent.start();
+    const waitingPrincipal = principalKeyFromUserId("waiting-user", access);
+    let waitingSettled = false;
+    const waitingAnswer = waitingAgent.answer({ question: "你好", access, principalKey: waitingPrincipal, messageId: "unbounded" });
+    waitingAnswer.then(() => { waitingSettled = true; }, () => { waitingSettled = true; });
+    await waitUntil(() => waitingClient.startTurnCalls.length === 1, "model turn should start");
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(waitingSettled, false, "legacy generation limits must not stop the model");
+    assert.equal(waitingClient.interruptTurnCalls.length, 0);
+    waitingClient.complete("thread-1", "turn-1", JSON.stringify({ answer: "等待模型完成后交付。", chart: null }));
+    assert.match((await waitingAnswer).answer, /等待模型完成/);
+    await waitingAgent.close();
 
     const failingClient = new FakeAppServerClient();
     failingClient.startTurn = async function startTurn(params) {
@@ -1660,7 +1690,7 @@ class FakeAppServerClient extends EventEmitter {
     assert.equal(closingQueries, 0);
     assert.equal(closingClient.startTurnCalls.length, 1);
     assert.equal(closingAgent.sessions.get(closingPrincipal).active, null);
-    assert.equal(activeBeforeClose.timeout, null);
+    assert.equal(activeBeforeClose.timeout, undefined);
 
     const fatalQueueClient = new FakeAppServerClient();
     let fatalQueueQueries = 0;
@@ -1683,13 +1713,13 @@ class FakeAppServerClient extends EventEmitter {
     assert.equal(fatalQueueQueries, 0);
     assert.equal(fatalQueueClient.startTurnCalls.length, 1);
     assert.equal(fatalQueueAgent.sessions.get(fatalQueuePrincipal).active, null);
-    assert.equal(activeBeforeFatal.timeout, null);
+    assert.equal(activeBeforeFatal.timeout, undefined);
     await fatalQueueAgent.close();
 
     const absoluteClient = new FakeAppServerClient();
     let absoluteQuerySignal;
-    const absoluteAgent = isolatedAgent("absolute-deadline", absoluteClient, {
-      config: { agentTurnTimeoutMs: 1000, agentTotalTimeoutMs: 30 },
+    const absoluteAgent = isolatedAgent("unbounded-query", absoluteClient, {
+      config: { agentTurnTimeoutMs: 10, agentTotalTimeoutMs: 10 },
       queryXbb: async (_args, _access, invocation = {}) => new Promise((_resolve, reject) => {
         absoluteQuerySignal = invocation.signal;
         const fail = () => reject(invocation.signal.reason || new Error("aborted"));
@@ -1699,19 +1729,56 @@ class FakeAppServerClient extends EventEmitter {
     });
     await absoluteAgent.start();
     const absolutePrincipal = principalKeyFromUserId("absolute-user", access);
-    const absoluteStartedAt = Date.now();
-    const absoluteAnswer = absoluteAgent.answer({ question: "集团9月业绩排名", access, principalKey: absolutePrincipal, messageId: "absolute-deadline" });
-    const keepAbsoluteTimerAlive = setTimeout(() => {}, 1000);
-    await assert.rejects(
-      absoluteAnswer,
-      (error) => /本轮处理超时/.test(error?.message || "") && error?.timeoutMs === 30
-    );
-    clearTimeout(keepAbsoluteTimerAlive);
-    assert.equal(absoluteQuerySignal.aborted, true);
-    assert.ok(Date.now() - absoluteStartedAt < 500, "预取必须受非滑动端到端截止约束");
-    assert.equal(absoluteClient.startTurnCalls.length, 0);
-    assert.equal(absoluteAgent.sessions.get(absolutePrincipal).active, null);
+    const stopWaiting = new AbortController();
+    let querySettled = false;
+    const absoluteAnswer = absoluteAgent.answer({ question: "集团9月业绩排名", access, principalKey: absolutePrincipal,
+      messageId: "unbounded-query", signal: stopWaiting.signal });
+    absoluteAnswer.then(() => { querySettled = true; }, () => { querySettled = true; });
+    await waitUntil(() => absoluteQuerySignal, "query should start");
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(querySettled, false, "legacy total limits must not stop an accepted query");
+    assert.equal(absoluteQuerySignal.aborted, false);
+    stopWaiting.abort();
+    await assert.rejects(absoluteAnswer, (error) => error.code === "REQUEST_CANCELLED");
+    assert.equal(absoluteQuerySignal.aborted, true, "manual stop must still cancel the active query");
     await absoluteAgent.close();
+
+    // 线上（features.multi_agent_v2=false）图表子 Agent 通过 collabAgentToolCall 汇报，
+    // 主 Agent 在 wait 期间必须暂停生成预算：2026-10-26 那次 300 秒超时正是因为协作项
+    // 未被转发，子 Agent 跑了 12.8 分钟却按主模型生成时间计时。
+    const collabClient = new FakeAppServerClient();
+    const collabAgent = isolatedAgent("collab-wait-budget", collabClient, {
+      config: { agentTurnTimeoutMs: 400, agentTotalTimeoutMs: 20000 }
+    });
+    await collabAgent.start();
+    const collabPrincipal = principalKeyFromUserId("collab-user", access);
+    let collabSettled = null;
+    const collabAnswer = collabAgent.answer({ question: "集团9月业绩排名", access, principalKey: collabPrincipal, messageId: "collab-wait" });
+    collabAnswer.then((value) => { collabSettled = value; }, (error) => { collabSettled = error; });
+    await nextImmediate();
+    const collabActive = collabAgent.sessions.get(collabPrincipal).active;
+    assert.ok(collabActive, "业务问题必须立即建立活动轮次");
+    await waitUntil(() => collabClient.startTurnCalls.length === 1, "取数后应开始模型分析");
+    collabClient.childThreads.set("child-chart", { parentThreadId: "thread-1", model: "deepseek-v4-1-flash", reasoningEffort: "low", forkedFromId: null });
+    const collabItem = (tool, agentsStates, receiverThreadIds = []) => collabClient.emit("notification", {
+      method: "item/completed",
+      params: { threadId: "thread-1", turnId: "turn-1", item: { type: "collabAgentToolCall", id: `collab-${tool}`,
+        tool, status: "completed", senderThreadId: "thread-1", receiverThreadIds, agentsStates } }
+    });
+    collabItem("spawn_agent", { "child-chart": "pendingInit" }, ["child-chart"]);
+    assert.equal(collabActive.timeout, undefined);
+    assert.equal(collabActive.absoluteTimeout, undefined);
+    await new Promise((resolve) => { setTimeout(resolve, 700); });
+    assert.equal(collabSettled, null, "等待图表子 Agent 期间不得按生成时限中止或降级本轮");
+    assert.equal(collabActive.deadlineExceeded, undefined);
+    assert.equal(collabAgent.sessions.get(collabPrincipal).active, collabActive);
+    collabItem("wait", {});
+    assert.equal(collabActive.timeout, undefined);
+    collabItem("wait", { "child-chart": "completed" });
+    assert.equal(collabActive.timeout, undefined);
+    collabClient.complete("thread-1", "turn-1", JSON.stringify({ answer: "9月集团业绩排名结论（MTD）。", chart: null }));
+    assert.match((await collabAnswer).answer, /MTD/);
+    await collabAgent.close();
 
     const cancelClient = new FakeAppServerClient();
     let dynamicQuerySignal;
@@ -1732,16 +1799,16 @@ class FakeAppServerClient extends EventEmitter {
     await nextImmediate();
     assert.equal(cancelClient.startTurnCalls.length, 1);
     const cancelActive = cancelAgent.sessions.get(cancelPrincipal).active;
-    assert.ok(cancelActive.timeout, "模型生成阶段必须保留独立超时");
-    assert.ok(cancelActive.absoluteTimeout, "整轮必须同时存在非滑动绝对截止");
+    assert.equal(cancelActive.timeout, undefined);
+    assert.equal(cancelActive.absoluteTimeout, undefined);
     cancelClient.emit("serverRequest", {
       id: 902,
       method: "item/tool/call",
       params: { threadId: "thread-1", turnId: "turn-1", tool: "query_xbb", arguments: { months: ["2026-09"], domains: ["opportunities"] } }
     });
     await dynamicQueryStarted;
-    assert.equal(cancelActive.timeout, null, "工具执行期间只暂停生成阶段计时器");
-    assert.ok(cancelActive.absoluteTimeout);
+    assert.equal(cancelActive.timeout, undefined);
+    assert.equal(cancelActive.absoluteTimeout, undefined);
     const cancelOutcome = Promise.allSettled([cancelAnswer]);
     await cancelAgent.close();
     assert.equal((await cancelOutcome)[0].status, "rejected");
@@ -1955,7 +2022,43 @@ class FakeAppServerClient extends EventEmitter {
     await finish(parserMiss);
     await autonomousAgent.close();
 
-    process.stdout.write(`${JSON.stringify({ success: true, checks: 235, runtime: "persistent-steerable-general-codex-with-xbb-skill" })}\n`);
+    const tuningClient = new FakeAppServerClient();
+    const tuningConfig = { ...config, codexModel: "deepseek-v4-1-flash", codexReasoningEffort: "high",
+      modelDrivenQueries: true, agentStatePath: path.join(tempRoot, "reasoning-state.json") };
+    const tuningAgent = new PersistentCodexAgent(tuningConfig, {
+      hostFactory: { start: async () => fakeHost }, clientFactory: () => tuningClient,
+      verifyLogin: () => ({}), readVersion: () => "0.151.0",
+      queryXbb: async () => { throw new Error("设置验证不得读取真实业务"); }
+    });
+    try {
+      await tuningAgent.start();
+      const sliderPrincipal = principalKeyFromUserId("reasoning-slider", access);
+      for (const [effort, question] of [["low", "你好"], ["high", "你好"], ["none", "解释复盘的方法"],
+        ["medium", "说明季度计划的步骤"], ["low", "本月集团业绩总额，只要文字"]]) {
+        const before = tuningClient.startTurnCalls.length;
+        const answer = tuningAgent.answer({ question, access, principalKey: sliderPrincipal, reasoningEffort: effort });
+        await waitUntil(() => tuningClient.startTurnCalls.length > before, "所选强度未启动原生 Turn");
+        const call = tuningClient.startTurnCalls.at(-1);
+        assert.equal(call.params.effort, effort, "所选强度不能被问候或经营路由重新覆盖");
+        assert.equal(tuningAgent.config.codexReasoningEffort, "high", "单次选择不能修改全局配置或其他客户的强度");
+        tuningClient.complete(call.params.threadId, call.id, JSON.stringify({ answer: "推理设置已验证，不含经营数字。", chart: null }));
+        await answer;
+      }
+      const beforeInvalid = tuningClient.startTurnCalls.length;
+      for (const effort of ["ultra", "xhigh", null, {}, 1]) {
+        await assert.rejects(tuningAgent.answer({ question: "你好", access, principalKey: sliderPrincipal, reasoningEffort: effort }), /推理强度/);
+      }
+      assert.equal(tuningClient.startTurnCalls.length, beforeInvalid);
+      const defaultAnswer = tuningAgent.answer({ question: "你好", access,
+        principalKey: principalKeyFromUserId("unchanged-default-user", access) });
+      await waitUntil(() => tuningClient.startTurnCalls.length > beforeInvalid, "未指定强度的既有请求未启动");
+      const call = tuningClient.startTurnCalls.at(-1);
+      assert.equal(call.params.effort, "none", "没有网页覆盖参数的入口保留原强度策略");
+      tuningClient.complete(call.params.threadId, call.id, JSON.stringify({ answer: "你好", chart: null }));
+      await defaultAnswer;
+    } finally { await tuningAgent.close(); }
+
+    process.stdout.write(`${JSON.stringify({ success: true, checks: 235, reasoningEffort: "per-turn selection and isolation verified", runtime: "persistent-steerable-general-codex-with-xbb-skill" })}\n`);
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }

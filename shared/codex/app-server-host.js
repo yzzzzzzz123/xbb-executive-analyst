@@ -5,6 +5,7 @@ const crypto = require("node:crypto");
 const http = require("node:http");
 const net = require("node:net");
 const { resolveCodexInvocation, sanitizeCodexEnvironment } = require("./runtime.js");
+const { providerArguments, ensureProviderTransport } = require("./model-provider.js");
 
 function signalError(signal, fallback = "Codex App Server 启动已取消。") {
   return signal?.reason instanceof Error ? signal.reason : new Error(fallback);
@@ -76,12 +77,13 @@ function reserveLoopbackPort(options = {}) {
   });
 }
 
-function buildAppServerCommand(invocation, endpoint, verifier) {
+function buildAppServerCommand(invocation, endpoint, verifier, config = {}) {
   return {
     command: invocation.command,
     args: [
       ...invocation.argsPrefix,
       "app-server", "--listen", endpoint,
+      ...(config.inferenceProvider === "ppio" ? providerArguments() : []),
       "--ws-auth", "capability-token",
       "--ws-token-sha256", verifier
     ]
@@ -138,6 +140,8 @@ class LocalAppServerHost {
   static async start(config = {}, options = {}) {
     const signal = options.signal;
     throwIfAborted(signal);
+    await ensureProviderTransport(config);
+    throwIfAborted(signal);
     const port = await withAbort((options.reservePort || reserveLoopbackPort)({ signal }), signal);
     throwIfAborted(signal);
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("无法分配 Codex App Server 回环端口。");
@@ -145,7 +149,7 @@ class LocalAppServerHost {
     const token = (options.randomBytes || crypto.randomBytes)(48).toString("base64url");
     const verifier = crypto.createHash("sha256").update(token, "utf8").digest("hex");
     const invocation = options.invocation || resolveCodexInvocation(config, options);
-    const command = buildAppServerCommand(invocation, endpoint, verifier);
+    const command = buildAppServerCommand(invocation, endpoint, verifier, config);
     const child = (options.spawn || childProcess.spawn)(command.command, command.args, {
       cwd: config.projectRoot,
       env: sanitizeCodexEnvironment(options.env || process.env, config),

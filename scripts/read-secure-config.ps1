@@ -46,8 +46,8 @@ try {
     }
     if (-not $WecomOnly) {
         $result['modelProvider'] = 'codex-app-server'
-        $result['codexModel'] = if ($stored.PSObject.Properties.Name -contains 'codexModel') { [string]$stored.codexModel } else { 'gpt-6-astra' }
-        $result['codexReasoningEffort'] = if ($stored.PSObject.Properties.Name -contains 'codexReasoningEffort') { [string]$stored.codexReasoningEffort } else { 'xhigh' }
+        $result['codexModel'] = if ($stored.PSObject.Properties.Name -contains 'codexModel') { [string]$stored.codexModel } else { 'deepseek-v4-1-flash' }
+        $result['codexReasoningEffort'] = if ($stored.PSObject.Properties.Name -contains 'codexReasoningEffort') { [string]$stored.codexReasoningEffort } else { 'high' }
         $result['codexContextWindow'] = if ($stored.PSObject.Properties.Name -contains 'codexContextWindow') { [int]$stored.codexContextWindow } else { 872000 }
         $result['codexAutoCompactTokenLimit'] = if ($stored.PSObject.Properties.Name -contains 'codexAutoCompactTokenLimit') { [int]$stored.codexAutoCompactTokenLimit } else { 750000 }
         $result['agentTurnTimeoutMs'] = if ($stored.PSObject.Properties.Name -contains 'agentTurnTimeoutMs') { [int]$stored.agentTurnTimeoutMs } else { 300000 }

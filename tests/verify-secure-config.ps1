@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param()
 
 $ErrorActionPreference = 'Stop'
@@ -33,8 +33,8 @@ try {
     if ([string]$full.wecomBotId -ne 'aibot_secure_test') { throw 'Bot ID round trip failed.' }
     if ([string]$full.wecomBotSecret -ne 'dummy-bot-secret-for-test') { throw 'Bot secret DPAPI round trip failed.' }
     if ([string]$full.modelProvider -ne 'codex-app-server') { throw 'Codex App Server provider round trip failed.' }
-    if ([string]$full.codexModel -ne 'gpt-6-astra') { throw 'Local Codex model round trip failed.' }
-    if ([string]$full.codexReasoningEffort -ne 'xhigh') { throw 'Local Codex reasoning effort round trip failed.' }
+    if ([string]$full.codexModel -ne 'deepseek-v4-1-flash') { throw 'Local Codex model round trip failed.' }
+    if ([string]$full.codexReasoningEffort -ne 'high') { throw 'Local Codex reasoning effort round trip failed.' }
     if ([int]$full.codexContextWindow -ne 872000 -or [int]$full.codexAutoCompactTokenLimit -ne 750000) { throw 'Large context config round trip failed.' }
     if ([int]$full.agentTurnTimeoutMs -ne 300000) { throw 'Codex Agent timeout round trip failed.' }
     if ([int]$full.generalTurnTimeoutMs -ne 900000) { throw 'Codex general turn timeout round trip failed.' }
@@ -112,7 +112,7 @@ try {
     if ([string]$policy.users.'*'.scope -ne 'all') { throw 'Any-user access policy was not persisted as an explicit read-only wildcard.' }
     if (@(Get-ChildItem -LiteralPath $testRoot -File | Where-Object { $_.Name -like 'access-policy.json.tmp-*' -or $_.Name -like 'access-policy.json.bak-*' }).Count -ne 0) { throw 'Atomic access policy replacement left temporary files.' }
 
-    Write-Output ([ordered]@{ success = $true; checks = 29; schemaVersion = '4.0'; dpapi = 'CurrentUser'; modelProvider = 'codex-app-server'; codexModel = 'gpt-6-astra'; reasoning = 'xhigh'; atomicReplace = 'passed'; migration = '3.0-and-early-4.0-passed'; anyUserAccess = 'passed' } | ConvertTo-Json -Compress)
+    Write-Output ([ordered]@{ success = $true; checks = 29; schemaVersion = '4.0'; dpapi = 'CurrentUser'; modelProvider = 'codex-app-server'; codexModel = 'deepseek-v4-1-flash'; reasoning = 'high'; atomicReplace = 'passed'; migration = '3.0-and-early-4.0-passed'; anyUserAccess = 'passed' } | ConvertTo-Json -Compress)
 } finally {
     if ([IO.Directory]::Exists($testRoot)) {
         $verified = [IO.Path]::GetFullPath($testRoot)

@@ -10,6 +10,7 @@ const PROJECT_ROOT = path.resolve(__dirname, "..");
 const SUITES = Object.freeze({
   unit: Object.freeze([
     "verify-project-boundaries.js",
+    "verify-ppio-provider.js",
     "verify-agent-framework.js",
     "verify-context-policy.js",
     "verify-task-checkpoint.js",
@@ -30,7 +31,7 @@ const SUITES = Object.freeze({
   ]),
   integration: Object.freeze([
     "verify-web-experience.js",
-    "verify-web-supervisor.js",
+    "verify-web-accounts.js",
     "verify-facts.js",
     "verify-query-scheduling.js",
     "verify-multi-period-consumers.js",
@@ -44,6 +45,7 @@ const SUITES = Object.freeze({
     "verify-wecom-long-connection.js",
   ]),
   windows: Object.freeze([
+    "verify-web-supervisor.js",
     "verify-runner-utf8.js",
     "verify-secure-config.ps1",
     "verify-hidden-task.ps1",

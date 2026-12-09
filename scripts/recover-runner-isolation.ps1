@@ -469,7 +469,7 @@ function Get-StableRunnerIsolationObservation(
             $reason = [string]$_.Exception.Data['XbbRunnerObservationUncertainty']
             if ($reason -notin @('cim_fields_unavailable', 'root_presence_changed') -or $RetryContext.Remaining -le 0) { throw }
             $elapsed = [int64]$RetryContext.Clock.ElapsedMilliseconds
-            if ($null -eq $RetryContext.DeadlineMs) { $RetryContext.DeadlineMs = $elapsed + 2000 }
+            if ($null -eq $RetryContext.DeadlineMs) { $RetryContext.DeadlineMs = $elapsed + 4000 }
             if ($elapsed -ge [int64]$RetryContext.DeadlineMs) { throw }
             $RetryContext.Remaining -= 1
             Start-Sleep -Milliseconds 50
@@ -604,7 +604,8 @@ function Invoke-RunnerIsolationRecovery(
         $marker = Read-RunnerIsolationMarker $markerFile.FullName
         if ($marker.CreatedAtMs -gt ($nowAtMs + 5000)) { throw 'Runner isolation marker timestamp is in the future.' }
         # All read-only scans for this marker share two extra observations and
-        # a monotonic two-second retry window. The caller's hard timeout stays
+        # a monotonic four-second retry window. A wide + directed CIM pair can
+        # take over two seconds under normal Windows load. The hard timeout stays
         # unchanged; persistent uncertainty still keeps the marker protected.
         $observationRetry = [pscustomobject]@{
             Remaining = 2; Clock = [Diagnostics.Stopwatch]::StartNew(); DeadlineMs = $null

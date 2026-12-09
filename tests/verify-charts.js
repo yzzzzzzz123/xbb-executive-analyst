@@ -6,6 +6,7 @@ const sharp = require("sharp");
 const { CHART_SCHEMA, validateSpec } = require("../skills/xbb-executive-chart/scripts/chart-contract.js");
 const { GENERAL_RESPONSE_SCHEMA, WECOM_RESPONSE_SCHEMA, parseAgentResponse } = require("../shared/codex/response-contract.js");
 const { render } = require("../shared/xbb/render-chart.js");
+const { VALIDATE_CHART_TOOL, chartRepairSchema, validateChartPreview } = require("../shared/codex/chart-validation-tool.js");
 const { createWecomAnswerImage, createWecomChartItem, createWecomEmergencyImage, renderAnswerSvg } = require("../shared/wecom/chart-image.js");
 const { PALETTE, contrastText, formatValue, wrap } = require("../shared/xbb/chart-primitives.js");
 
@@ -59,10 +60,10 @@ const specs = [
 
 const SUPPORTED_SCHEMA_KEYWORDS = new Set([
   "type", "anyOf", "properties", "required", "additionalProperties", "items",
-  "enum", "description", "minLength", "maxLength", "minimum", "minItems", "maxItems"
+  "enum", "description", "minLength", "maxLength", "minimum", "minItems", "maxItems", "$defs", "$ref"
 ]);
 
-function assertSupportedOutputSchema(schema, path = "$") {
+function assertSupportedOutputSchema(schema, path = "$", root = schema) {
   assert.ok(schema && typeof schema === "object" && !Array.isArray(schema), `${path} 必须是 Schema 对象`);
   for (const key of Object.keys(schema)) {
     assert.ok(SUPPORTED_SCHEMA_KEYWORDS.has(key), `${path} 使用了 Structured Outputs 不支持的关键字 ${key}`);
@@ -73,16 +74,70 @@ function assertSupportedOutputSchema(schema, path = "$") {
   }
   if (schema.properties) {
     for (const [name, propertySchema] of Object.entries(schema.properties)) {
-      assertSupportedOutputSchema(propertySchema, `${path}.properties.${name}`);
+      assertSupportedOutputSchema(propertySchema, `${path}.properties.${name}`, root);
     }
   }
-  if (schema.items) assertSupportedOutputSchema(schema.items, `${path}.items`);
-  if (schema.anyOf) schema.anyOf.forEach((variant, index) => assertSupportedOutputSchema(variant, `${path}.anyOf[${index}]`));
+  if (schema.items) assertSupportedOutputSchema(schema.items, `${path}.items`, root);
+  if (schema.anyOf) schema.anyOf.forEach((variant, index) => assertSupportedOutputSchema(variant, `${path}.anyOf[${index}]`, root));
+  if (schema.$ref) {
+    assert.match(schema.$ref, /^#\/\$defs\/[a-zA-Z0-9_]+$/);
+    assert.ok(root.$defs?.[schema.$ref.slice("#/$defs/".length)], `${path} must resolve locally`);
+  }
+  for (const [name, definition] of Object.entries(schema.$defs || {})) assertSupportedOutputSchema(definition, `${path}.$defs.${name}`, root);
+}
+
+function expandToolSchema(node, root = node) {
+  if (Array.isArray(node)) return node.map((value) => expandToolSchema(value, root));
+  if (!node || typeof node !== "object") return node;
+  if (node.$ref) return expandToolSchema(root.$defs[node.$ref.slice("#/$defs/".length)], root);
+  return Object.fromEntries(Object.entries(node).filter(([key]) => key !== "$defs").map(([key, value]) => [key, expandToolSchema(value, root)]));
 }
 
 (async () => {
   assertSupportedOutputSchema(WECOM_RESPONSE_SCHEMA);
   assertSupportedOutputSchema(GENERAL_RESPONSE_SCHEMA);
+  assertSupportedOutputSchema(VALIDATE_CHART_TOOL.inputSchema);
+  assert.deepEqual(expandToolSchema(VALIDATE_CHART_TOOL.inputSchema), {
+    type: "object", additionalProperties: false, required: ["spec"], properties: { spec: CHART_SCHEMA }
+  }, "Compact tool grammar must preserve every field, type, bound and rejection of the original contract");
+  assert.ok(Buffer.byteLength(JSON.stringify(VALIDATE_CHART_TOOL), "utf8") < 20 * 1024, "Repeated chart definitions must stay out of the model critical path");
+  assert.ok(Buffer.byteLength(JSON.stringify(WECOM_RESPONSE_SCHEMA), "utf8") < 2048, "Final delivery needs only text and a validated reference");
+  assert.deepEqual(WECOM_RESPONSE_SCHEMA.properties.chart.anyOf.map((variant) => variant.type), ["null", "object"]);
+  assert.deepEqual(WECOM_RESPONSE_SCHEMA.properties.chart.anyOf[1].properties.type.enum, ["validated"]);
+  const delivered = JSON.stringify({ answer: "已核对本轮数据，以下是可独立阅读的分析。", chart: null });
+  const expectedDelivery = parseAgentResponse(delivered);
+  for (const envelope of ["```json\n" + delivered + "\n```", delivered + "\n```", "```\n" + delivered + "\n```"])
+    assert.deepEqual(parseAgentResponse(envelope), expectedDelivery, "Known provider fences must preserve a valid delivery without model retries");
+  for (const invalid of [delivered + "\n其他解释\n```", "其他解释\n" + delivered, delivered + "\n{}\n```", delivered.slice(0, -1) + "\n```", delivered + "\n```\ntrailing"])
+    assert.throws(() => parseAgentResponse(invalid), /有效结构化结果/, "Unrecognized prose, multiple values and truncated JSON must remain rejected");
+  const ownedId = "11111111-1111-4111-8111-111111111111";
+  const owned = { type: "validated", id: ownedId };
+  const ownership = { resolveChart: (id) => id === ownedId ? specs[0] : null };
+  const quotedText = '集团本月表现为"分化"，完整文字仍保留。\n金额与口径保持原样。';
+  const malformedQuotes = '{"answer":"' + quotedText + '","chart":' + JSON.stringify(owned) + '}';
+  const repaired = parseAgentResponse(malformedQuotes, ownership);
+  assert.equal(repaired.answer, quotedText, "Only broken string escaping changes; text, digits and line breaks must be preserved");
+  assert.deepEqual(repaired.chart, parseAgentResponse(JSON.stringify({ answer: quotedText, chart: owned }), ownership).chart);
+  const mixedEscapes = '{"answer":"原有\\n换行、\\"合法引号\\"与"未转义引号"并存，\\u4e2d文。","chart":' + JSON.stringify(owned) + '}';
+  assert.equal(parseAgentResponse(mixedEscapes, ownership).answer, '原有\n换行、"合法引号"与"未转义引号"并存，中文。');
+  for (const invalid of [malformedQuotes.replace(ownedId, "22222222-2222-4222-8222-222222222222"),
+    malformedQuotes.replace(JSON.stringify(owned), 'null'), malformedQuotes.replace(JSON.stringify(owned), JSON.stringify(specs[0])),
+    malformedQuotes.replace(',"chart":', ',"unexpected":"hidden","chart":'), malformedQuotes + '\n{}',
+    'prefix\n' + malformedQuotes, malformedQuotes.slice(0, -1), malformedQuotes.replace('集团', '\\x41集团'),
+    malformedQuotes.replace(JSON.stringify(owned), JSON.stringify({ ...owned, extra: true }))])
+    assert.throws(() => parseAgentResponse(invalid, ownership), /有效结构化结果/, "Ambiguous envelopes, foreign refs, raw specs and extra fields must remain rejected");
+  assert.throws(() => parseAgentResponse(malformedQuotes), /有效结构化结果/, "A malformed body cannot recover without current artifact ownership");
+  const readableAnswer = '**本月表现分化。**\n\n公司对比、关键数字与必要口径均在正文保留。';
+  const readableEnvelope = readableAnswer + '\n\n```chart\n' + JSON.stringify(owned) + '\n```';
+  assert.equal(parseAgentResponse(readableEnvelope, ownership).answer, readableAnswer);
+  assert.deepEqual(parseAgentResponse(readableEnvelope, ownership).chart, repaired.chart);
+  assert.equal(parseAgentResponse(readableEnvelope.replace('```chart', '```json'), ownership).answer, readableAnswer);
+  for (const invalid of [readableEnvelope.replace(ownedId, "22222222-2222-4222-8222-222222222222"),
+    readableEnvelope.replace(JSON.stringify(owned), JSON.stringify(specs[0])), readableEnvelope + '\nextra',
+    readableEnvelope.replace(JSON.stringify(owned), JSON.stringify({ ...owned, extra: true })),
+    '```json\n{}\n```\n' + readableEnvelope, '{}\n' + readableEnvelope, '\n```chart\n' + JSON.stringify(owned) + '\n```'])
+    assert.throws(() => parseAgentResponse(invalid, ownership), /有效结构化结果/, "Prose envelopes require one unambiguous final owned reference and independent text");
+  assert.throws(() => parseAgentResponse(readableEnvelope), /有效结构化结果/);
   assert.equal(CHART_SCHEMA.anyOf.length, 7);
   for (const variant of CHART_SCHEMA.anyOf) {
     assert.equal(variant.type, "object");
@@ -92,6 +147,45 @@ function assertSupportedOutputSchema(schema, path = "$") {
   const barSchema = CHART_SCHEMA.anyOf.find((variant) => variant.properties.type.enum[0] === "bar");
   assert.ok(barSchema.properties.insight);
   assert.equal(Object.hasOwn(barSchema.properties, "items"), false);
+
+  // One repair response must expose the complete governed shape, without
+  // reflecting submitted facts or accepting aliases that caused live retries.
+  for (const spec of specs) {
+    const guide = chartRepairSchema(spec);
+    assert.strictEqual(guide, CHART_SCHEMA.anyOf.find((variant) => variant.properties.type.enum[0] === spec.type));
+    assertSupportedOutputSchema(guide);
+    assert.deepEqual(guide.properties.findings.items.required, ["relation", "subject", "baseline"]);
+    assert.deepEqual(guide.properties.findings.items.properties.subject.required, ["series", "category", "axis"]);
+    assert.equal(JSON.stringify(guide).includes(spec.title), false);
+  }
+  const repairComposite = { type: "composite", title: "private repair title", panels: [specs[2], specs[3]] };
+  const compositeGuide = chartRepairSchema({ analysis: "private reasoning", chart: repairComposite });
+  assertSupportedOutputSchema(compositeGuide);
+  assert.deepEqual(compositeGuide.properties.panels.items.anyOf.map((variant) => variant.properties.type.enum[0]), ["line", "donut"]);
+  assert.doesNotMatch(JSON.stringify(compositeGuide), /private repair title|private reasoning/);
+  assert.doesNotThrow(() => chartRepairSchema({ type: "composite", panels: {} }));
+  assert.strictEqual(chartRepairSchema(null), CHART_SCHEMA);
+  assert.strictEqual(chartRepairSchema({ type: "unsupported" }), CHART_SCHEMA);
+  assert.deepEqual(chartRepairSchema(JSON.stringify(repairComposite)), compositeGuide,
+    "JSON-encoded native tool arguments must receive the same relevant repair grammar");
+  const directPreview = await validateChartPreview({ spec: specs[0] });
+  const encodedPreview = await validateChartPreview({ spec: JSON.stringify(specs[0]) });
+  assert.deepEqual(encodedPreview.spec, directPreview.spec, "Transport decoding must preserve the exact chart and calculations");
+  assert.ok(encodedPreview.preview.length > 0);
+  await assert.rejects(validateChartPreview({ spec: JSON.stringify({ ...specs[0], unauthorized: true }) }), /不支持字段/,
+    "Encoded arguments cannot bypass additional-field validation");
+  await assert.rejects(validateChartPreview({ spec: JSON.stringify({ ...specs[0], series: [{ name: "回款", data: [1, 2, 3, 4] }] }) }), /不支持字段/);
+  await assert.rejects(validateChartPreview({ spec: JSON.stringify(specs[0]), extra: true }), /不附加其他字段/);
+  await assert.rejects(validateChartPreview({ spec: JSON.stringify({ title: "x".repeat(70 * 1024) }) }), /64 KiB/);
+  await assert.rejects(validateChartPreview({ spec: "{invalid-json" }));
+  await assert.rejects(validateChartPreview({ spec: { ...repairComposite, subtitle: "", note: "", panels: [specs[2], {
+    ...specs[3], finding: null, findings: [{ relation: "maximum", subject: { series: "", category: "课程", axis: "value" }, baseline: null }]
+  }] } }), /panels\[1\].*findings\[0\].*donut.*difference\/share\/top-share/,
+    "Repair diagnostics must identify the failing panel/finding and its allowed relations in one round");
+  const invalidItems = { ...specs[3], items: specs[3].items.map(({ name, value }) => ({ label: name, value })) };
+  chartRepairSchema(invalidItems);
+  assert.throws(() => validateSpec(invalidItems), /label/);
+  assert.deepEqual(validateSpec(specs[3]).items, specs[3].items, "修复提示不能改变严格校验或数值");
 
   for (const spec of specs) {
     const normalized = validateSpec(spec);

@@ -48,6 +48,7 @@ function Write-AtomicBytes([string]$Path, [byte[]]$Bytes) {
     [IO.Directory]::CreateDirectory($parent) | Out-Null
     $temporary = "$resolved.tmp-$PID-$([DateTime]::UtcNow.Ticks)"
     [IO.File]::WriteAllBytes($temporary, $Bytes)
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { [IO.File]::SetUnixFileMode($temporary, [IO.UnixFileMode]384) }
     $backup = "$resolved.bak-$PID-$([DateTime]::UtcNow.Ticks)"
     try {
         if ([IO.File]::Exists($resolved)) {
@@ -324,12 +325,18 @@ if ($requiresOrderData -and @($months | Where-Object { $_ -lt $performanceDataSt
 $metricList = @($Metrics | ForEach-Object { ([string]$_).Split(',') } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Sort-Object -Unique)
 $domainArgument = $domainList -join ','
 
-$xbbCredentialPath = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Codex\xbb-openapi\credentials.json'
-if (-not [IO.File]::Exists($xbbCredentialPath)) { throw "销帮帮凭据文件不存在：$xbbCredentialPath" }
-$xbbCredentialIdentity = Get-Content -LiteralPath $xbbCredentialPath -Raw -Encoding UTF8 | ConvertFrom-Json
-if ([string]::IsNullOrWhiteSpace([string]$xbbCredentialIdentity.baseUrl) -or [string]::IsNullOrWhiteSpace([string]$xbbCredentialIdentity.corpid)) {
-    throw '销帮帮凭据缺少 baseUrl 或 corpid，无法隔离查询缓存。'
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+    . (Join-Path $sharedXbbRoot 'linux-security.ps1')
+    $xbbCredentialIdentity = Get-XbbLinuxCredential -IdentityOnly
+} else {
+    $xbbCredentialPath = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Codex\xbb-openapi\credentials.json'
+    if (-not [IO.File]::Exists($xbbCredentialPath)) { throw "销帮帮凭据文件不存在：$xbbCredentialPath" }
+    $xbbCredentialIdentity = Get-Content -LiteralPath $xbbCredentialPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ([string]::IsNullOrWhiteSpace([string]$xbbCredentialIdentity.baseUrl) -or [string]::IsNullOrWhiteSpace([string]$xbbCredentialIdentity.corpid)) {
+        throw '销帮帮凭据缺少 baseUrl 或 corpid，无法隔离查询缓存。'
+    }
 }
+
 $tenantMaterial = ([string]$xbbCredentialIdentity.baseUrl).TrimEnd('/').ToLowerInvariant() + "`n" + ([string]$xbbCredentialIdentity.corpid)
 $tenantHasher = [Security.Cryptography.SHA256]::Create()
 try {
@@ -340,22 +347,38 @@ try {
     $xbbCredentialIdentity = $null
 }
 
-$localRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Codex\xbb-executive-analyst'
-$cacheRoot = Join-Path $localRoot 'cache'
-$runRoot = Join-Path ([IO.Path]::GetTempPath()) 'Codex\xbb-executive-analyst\runs'
-[IO.Directory]::CreateDirectory($cacheRoot) | Out-Null
-[IO.Directory]::CreateDirectory($runRoot) | Out-Null
-
-$cacheRootResolved = [IO.Path]::GetFullPath($cacheRoot).TrimEnd('\')
-foreach ($file in Get-ChildItem -LiteralPath $cacheRootResolved -File -Filter '*.dpapi' -ErrorAction SilentlyContinue) {
-    $candidate = [IO.Path]::GetFullPath($file.FullName)
-    if ($candidate.StartsWith($cacheRootResolved + '\', [StringComparison]::OrdinalIgnoreCase) -and ([DateTime]::UtcNow - $file.LastWriteTimeUtc).TotalHours -ge 24) {
-        [IO.File]::Delete($candidate)
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+    $cacheRoot = Join-Path $script:XbbLinuxStateRoot 'cache/facts'
+    $runRoot = Join-Path $script:XbbLinuxStateRoot 'runtime/runner-runs'
+    Initialize-XbbLinuxDirectory -Path $cacheRoot
+    Initialize-XbbLinuxDirectory -Path $runRoot
+    $cacheRootResolved = [IO.Path]::GetFullPath($cacheRoot).TrimEnd('/')
+    foreach ($file in Get-ChildItem -LiteralPath $cacheRootResolved -File -Filter '*.aesgcm' -ErrorAction SilentlyContinue) {
+        $candidate = [IO.Path]::GetFullPath($file.FullName)
+        if ($candidate.StartsWith($cacheRootResolved + '/', [StringComparison]::Ordinal) -and ([DateTime]::UtcNow - $file.LastWriteTimeUtc).TotalHours -ge 24) {
+            [IO.File]::Delete($candidate)
+        }
     }
+    $entropy = $null
+} else {
+    $localRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Codex\xbb-executive-analyst'
+    $cacheRoot = Join-Path $localRoot 'cache'
+    $runRoot = Join-Path ([IO.Path]::GetTempPath()) 'Codex\xbb-executive-analyst\runs'
+    [IO.Directory]::CreateDirectory($cacheRoot) | Out-Null
+    [IO.Directory]::CreateDirectory($runRoot) | Out-Null
+
+    $cacheRootResolved = [IO.Path]::GetFullPath($cacheRoot).TrimEnd('\')
+    foreach ($file in Get-ChildItem -LiteralPath $cacheRootResolved -File -Filter '*.dpapi' -ErrorAction SilentlyContinue) {
+        $candidate = [IO.Path]::GetFullPath($file.FullName)
+        if ($candidate.StartsWith($cacheRootResolved + '\', [StringComparison]::OrdinalIgnoreCase) -and ([DateTime]::UtcNow - $file.LastWriteTimeUtc).TotalHours -ge 24) {
+            [IO.File]::Delete($candidate)
+        }
+    }
+
+    [void][Reflection.Assembly]::LoadWithPartialName('System.Security')
+    $entropy = [Text.UTF8Encoding]::new($false).GetBytes('xbb-executive-analyst-cache-v1')
 }
 
-[void][Reflection.Assembly]::LoadWithPartialName('System.Security')
-$entropy = [Text.UTF8Encoding]::new($false).GetBytes('xbb-executive-analyst-cache-v1')
 $isolationRunPrefix = if ([string]::IsNullOrWhiteSpace($IsolationToken)) { 'run' } else { "run-$IsolationToken" }
 $runId = "$isolationRunPrefix-$PID-$([DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff'))-$([Guid]::NewGuid().ToString('N').Substring(0,8))"
 $runDir = Join-Path $runRoot $runId
@@ -378,7 +401,8 @@ try {
         $demandMaterial = [ordered]@{ domains = @($domainList | Sort-Object); date = $Date; metrics = @($metricList); company = $Company; person = $Person } | ConvertTo-Json -Compress
         $demandHasher = [Security.Cryptography.SHA256]::Create()
         try { $demandKey = (($demandHasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($demandMaterial)) | ForEach-Object { $_.ToString('x2') }) -join '') } finally { $demandHasher.Dispose() }
-        $cachePath = Join-Path $cacheRoot "source-v7-$tenantFingerprint-$demandKey-$selectedMonth.dpapi"
+        $cacheExtension = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { 'dpapi' } else { 'aesgcm' }
+        $cachePath = Join-Path $cacheRoot "source-v7-$tenantFingerprint-$demandKey-$selectedMonth.$cacheExtension"
         $cacheHit = $false
 
         if (-not $ForceRefresh -and [IO.File]::Exists($cachePath)) {
@@ -386,11 +410,13 @@ try {
             if (([DateTime]::UtcNow - $cacheItem.LastWriteTimeUtc).TotalMinutes -lt 5) {
                 try {
                     $protected = [IO.File]::ReadAllBytes($cachePath)
-                    $plain = [Security.Cryptography.ProtectedData]::Unprotect(
-                        $protected,
-                        $entropy,
-                        [Security.Cryptography.DataProtectionScope]::CurrentUser
-                    )
+                    $plain = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+                        [Security.Cryptography.ProtectedData]::Unprotect(
+                            $protected, $entropy, [Security.Cryptography.DataProtectionScope]::CurrentUser
+                        )
+                    } else {
+                        Unprotect-XbbLinuxCache -Bytes $protected -CachePath $cachePath
+                    }
                     [IO.File]::WriteAllBytes($sourcePath, $plain)
                     $cacheHit = $true
                 } catch {
@@ -421,11 +447,13 @@ try {
             }
             $plain = [IO.File]::ReadAllBytes($sourcePath)
             try {
-                $protected = [Security.Cryptography.ProtectedData]::Protect(
-                    $plain,
-                    $entropy,
-                    [Security.Cryptography.DataProtectionScope]::CurrentUser
-                )
+                $protected = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+                    [Security.Cryptography.ProtectedData]::Protect(
+                        $plain, $entropy, [Security.Cryptography.DataProtectionScope]::CurrentUser
+                    )
+                } else {
+                    Protect-XbbLinuxCache -Bytes $plain -CachePath $cachePath
+                }
                 Write-AtomicBytes -Path $cachePath -Bytes $protected
             } finally {
                 $plain = $null
@@ -507,3 +535,5 @@ try {
     if ([IO.Directory]::Exists($runDir)) { [IO.Directory]::Delete($runDir, $true) }
     $entropy = $null
 }
+
+# FDE_XBB_LINUX_OVERLAY_V1

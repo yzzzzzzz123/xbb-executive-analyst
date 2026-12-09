@@ -26,32 +26,42 @@ Set-StrictMode -Version Latest
 
 $sharedXbbRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $extractor = Join-Path $sharedXbbRoot 'export-live-data.js'
-$credentialRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Codex\xbb-openapi'
-$credentialPath = Join-Path $credentialRoot 'credentials.json'
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+    . (Join-Path $sharedXbbRoot 'linux-security.ps1')
+    if (-not (Test-Path -LiteralPath $extractor -PathType Leaf)) { throw 'The approved live extractor is missing.' }
+    $resolvedOutput = [IO.Path]::GetFullPath($OutputPath)
+    $credential = Get-XbbLinuxCredential
+    $apiToken = [string]$credential.apiToken
+    $secureToken = $null
+    $tokenPointer = [IntPtr]::Zero
+} else {
+    $credentialRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Codex\xbb-openapi'
+    $credentialPath = Join-Path $credentialRoot 'credentials.json'
 
-foreach ($requiredFile in @($extractor, $credentialPath)) {
-    if (-not (Test-Path -LiteralPath $requiredFile -PathType Leaf)) {
-        throw "Required live-data file is missing: $requiredFile"
+    foreach ($requiredFile in @($extractor, $credentialPath)) {
+        if (-not (Test-Path -LiteralPath $requiredFile -PathType Leaf)) {
+            throw "Required live-data file is missing: $requiredFile"
+        }
     }
-}
 
-$resolvedOutput = [System.IO.Path]::GetFullPath($OutputPath)
-$credential = Get-Content -LiteralPath $credentialPath -Raw -Encoding UTF8 | ConvertFrom-Json
-foreach ($field in @('baseUrl', 'corpid', 'apiTokenDpapi')) {
-    if ([string]::IsNullOrWhiteSpace([string]$credential.$field)) {
-        throw "Saved credential field is missing: $field"
+    $resolvedOutput = [System.IO.Path]::GetFullPath($OutputPath)
+    $credential = Get-Content -LiteralPath $credentialPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    foreach ($field in @('baseUrl', 'corpid', 'apiTokenDpapi')) {
+        if ([string]::IsNullOrWhiteSpace([string]$credential.$field)) {
+            throw "Saved credential field is missing: $field"
+        }
     }
-}
 
-$secureToken = ConvertTo-SecureString ([string]$credential.apiTokenDpapi)
-$tokenPointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureToken)
-try {
-    $apiToken = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($tokenPointer)
-} finally {
-    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($tokenPointer)
-}
-if ([string]::IsNullOrWhiteSpace($apiToken)) {
-    throw 'The saved API token could not be decrypted for the current Windows user.'
+    $secureToken = ConvertTo-SecureString ([string]$credential.apiTokenDpapi)
+    $tokenPointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureToken)
+    try {
+        $apiToken = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($tokenPointer)
+    } finally {
+        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($tokenPointer)
+    }
+    if ([string]::IsNullOrWhiteSpace($apiToken)) {
+        throw 'The saved API token could not be decrypted for the current Windows user.'
+    }
 }
 
 $previousBase = $env:XBB_API_BASE
@@ -90,3 +100,5 @@ try {
     $secureToken = $null
     $tokenPointer = [IntPtr]::Zero
 }
+
+# FDE_XBB_LINUX_OVERLAY_V1

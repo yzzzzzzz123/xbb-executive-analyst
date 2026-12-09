@@ -18,17 +18,17 @@ function isRequestLifecycleError(error) {
   return error?.code === REQUEST_DEADLINE_EXCEEDED || error?.code === REQUEST_CANCELLED;
 }
 
-// One request, one non-sliding monotonic deadline, including time spent waiting
-// for startup or another turn. Callers may only narrow this budget.
+// Analysis requests wait for completion or explicit cancellation. An optional
+// finite budget remains available to bounded transport operations and tests.
 function createRequestLifecycle({ signal, remainingMs, timeoutMs, routeMode = "general", onCancel,
   makeError = (kind) => lifecycleError(kind, routeMode),
   clock = { now: () => performance.now(), setTimeout, clearTimeout } } = {}) {
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error("请求总预算必须是正数。");
+  if (timeoutMs != null && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) throw new Error("请求总预算必须是正数。");
   if (remainingMs !== undefined && typeof remainingMs !== "function") throw new Error("remainingMs 必须是返回剩余毫秒数的函数。");
   if (signal !== undefined && (!signal || typeof signal.addEventListener !== "function" || typeof signal.aborted !== "boolean")) throw new Error("请求 signal 必须是 AbortSignal。");
   const controller = new AbortController();
   const startedAt = clock.now();
-  let deadline = startedAt + timeoutMs;
+  let deadline = timeoutMs == null ? Infinity : startedAt + timeoutMs;
   let timer = null;
   let settled = false;
   let terminalError = null;
@@ -59,7 +59,7 @@ function createRequestLifecycle({ signal, remainingMs, timeoutMs, routeMode = "g
     if (remainingMs) {
       let value;
       try { value = remainingMs(); } catch { cancel("cancelled"); return 0; }
-      if (!Number.isFinite(value)) { cancel("cancelled"); return 0; }
+      if (value !== Infinity && !Number.isFinite(value)) { cancel("cancelled"); return 0; }
       deadline = Math.min(deadline, current + Math.max(0, value));
     }
     const left = Math.max(0, deadline - current);
@@ -85,6 +85,7 @@ function createRequestLifecycle({ signal, remainingMs, timeoutMs, routeMode = "g
     const left = remaining();
     if (settled) return;
     if (left <= 0) { cancel("deadline"); return; }
+    if (left === Infinity) return;
     schedule(left);
   };
   const settle = (operation, value) => {

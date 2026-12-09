@@ -44,7 +44,7 @@ function createCompletionGraph({ parse, businessMode, verifyChartAgent, isCurren
       if (!isCurrent()) return { stale: true };
       if (verified) return {};
       onUnverified();
-      return { answer: { answer: `${answer.answer}\n\n本次图表未通过专职 ultra 子 Agent 完成校验，暂未生成；以上为已核验的数据分析。`, chart: null } };
+      return { answer: { answer: `${answer.answer}\n\n本次图表未通过专职出图子 Agent 完成校验，暂未生成；以上为已核验的数据分析。`, chart: null } };
     })
     .addNode("join_review", () => ({ stale: !isCurrent() }))
     .addEdge(START, "parse_answer")

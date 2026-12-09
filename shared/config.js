@@ -3,6 +3,7 @@
 const childProcess = require("node:child_process");
 const os = require("node:os");
 const path = require("node:path");
+const { PPIO_MODEL, PPIO_EFFORT } = require("./model-policy.js");
 
 const projectRoot = path.resolve(__dirname, "..");
 
@@ -78,7 +79,7 @@ function validateReasoningEffort(value) {
 }
 
 function validateCodexModel(value) {
-  if (typeof value !== "string" || !/^[A-Za-z0-9._-]{2,128}$/.test(value)) {
+  if (typeof value !== "string" || !/^(?:[A-Za-z0-9_-]+\/)?[A-Za-z0-9._-]{2,128}$/.test(value)) {
     throw new Error("Codex 模型名称格式无效。");
   }
   return value;
@@ -110,8 +111,9 @@ function loadConfig(options = {}) {
     ...transport,
     modelProvider,
     projectRoot,
-    codexModel: validateCodexModel(envValue(env, "XBB_CODEX_MODEL", stored.codexModel || "gpt-6-astra")),
-    codexReasoningEffort: validateReasoningEffort(envValue(env, "XBB_CODEX_REASONING_EFFORT", stored.codexReasoningEffort || "xhigh")),
+    inferenceProvider: "ppio",
+    codexModel: PPIO_MODEL,
+    codexReasoningEffort: PPIO_EFFORT,
     codexContextWindow: parseInteger(envValue(env, "XBB_CODEX_CONTEXT_WINDOW", stored.codexContextWindow ?? 872000), "Codex 上下文窗口", 32768, 872000),
     codexAutoCompactTokenLimit: parseInteger(envValue(env, "XBB_CODEX_AUTO_COMPACT_TOKEN_LIMIT", stored.codexAutoCompactTokenLimit ?? 750000), "Codex 自动压缩阈值", 16384, 784800),
     modelDrivenQueries: true,

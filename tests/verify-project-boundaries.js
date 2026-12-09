@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { builtinModules } = require("node:module");
+const { builtinModules, isBuiltin } = require("node:module");
 const { validateSuiteManifest, windowsPowerShellEnvironment } = require("../scripts/run-tests.js");
 
 const PROJECT_ROOT = path.resolve(__dirname, "..");
@@ -11,15 +11,16 @@ const BUILTINS = new Set(builtinModules.flatMap((name) => [name, `node:${name}`]
 // The existing responsibilities in AGENTS.md are enforceable dependency rules.
 // Same-layer imports are allowed; lower layers must not import a consumer.
 const ALLOWED_LAYERS = {
-  config: new Set(),
+  config: new Set(["model-policy"]),
+  "model-policy": new Set(),
   security: new Set(),
   observability: new Set(["security"]),
   langchain: new Set(),
   xbb: new Set(["security", "observability", "langchain", "chart-contract"]),
   rag: new Set(["security", "observability", "langchain"]),
-  codex: new Set(["security", "observability", "langchain", "xbb", "rag", "chart-contract"]),
+  codex: new Set(["security", "observability", "langchain", "xbb", "rag", "chart-contract", "model-policy"]),
   wecom: new Set(["config", "security", "observability", "xbb", "rag", "codex"]),
-  web: new Set(["config", "security", "codex", "xbb"]),
+  web: new Set(["config", "security", "codex", "xbb", "model-policy"]),
   "chart-contract": new Set(),
 };
 const ALLOWED_PACKAGES = {
@@ -67,6 +68,7 @@ function relative(file) {
 function layerOf(file) {
   const name = relative(file);
   if (CHART_MODULES.has(name)) return "chart-contract";
+  if (name === "shared/model-policy.js") return "model-policy";
   if (name === "shared/config.js") return "config";
   const match = /^shared\/([^/]+)\//.exec(name);
   assert.ok(match && Object.hasOwn(ALLOWED_LAYERS, match[1]), `Unowned runtime module: ${name}`);
@@ -90,7 +92,7 @@ for (const file of files) {
   }
   for (const [, , specifier] of imports) {
     dependencies += 1;
-    if (BUILTINS.has(specifier)) {
+    if (BUILTINS.has(specifier) || isBuiltin(specifier)) {
       if (["security", "observability", "langchain", "rag", "chart-contract"].includes(sourceLayer)) {
         assert.ok(!/^(?:node:)?(?:https?|http2|net|tls|dgram|child_process|worker_threads)$/.test(specifier), `Foundation layer starts network/process work: ${relative(file)} -> ${specifier}`);
       }

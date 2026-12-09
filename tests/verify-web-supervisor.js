@@ -27,7 +27,12 @@ async function run() {
           process.exit(0);
         }
       });
-      if (process.env.XBB_TEST_FAILURE === 'web') setTimeout(() => process.exit(17), 100);
+      if (['recover-web', 'stop-recovery'].includes(process.env.XBB_TEST_FAILURE)) {
+        const counter = path.join(process.env.LOCALAPPDATA, 'worker-count');
+        const count = (fs.existsSync(counter) ? Number(fs.readFileSync(counter, 'utf8')) : 0) + 1;
+        fs.writeFileSync(counter, String(count));
+        if (count === 1) setTimeout(() => process.exit(17), 100);
+      } else if (process.env.XBB_TEST_FAILURE === 'web') setTimeout(() => process.exit(17), 100);
     }
   `);
   fs.writeFileSync(preload, `
@@ -36,7 +41,9 @@ async function run() {
     const originalSpawn = cp.spawn;
     const fixture = ${JSON.stringify(fixture)};
     cp.fork = (_file, _args, options) => originalFork(fixture, ['web'], { ...options, execArgv: [] });
-    cp.spawn = (_file, _args, options) => originalSpawn(process.execPath, [fixture, 'tunnel'], options);
+    cp.spawn = (_file, args, options) => args.includes('supervise')
+      ? originalSpawn(_file, ['--require', __filename, ...args], options)
+      : originalSpawn(process.execPath, [fixture, 'tunnel'], options);
   `);
   try {
     for (const failure of ["web", "tunnel", "manual-stop"]) {
@@ -80,10 +87,55 @@ async function run() {
         if (child.exitCode === null && child.signalCode === null) { child.kill(); await completed; }
       }
     }
+    for (const failure of ["recover-web", "stop-recovery"]) {
+      const localRoot = path.join(temporary, failure);
+      const runtimeRoot = path.join(localRoot, "Codex", "xbb-executive-analyst", "web");
+      fs.mkdirSync(runtimeRoot, { recursive: true });
+      fs.writeFileSync(path.join(runtimeRoot, "config.json"), JSON.stringify({ port: 65534, publicOrigin: "http://127.0.0.1:65534" }));
+      const environment = { ...process.env, LOCALAPPDATA: localRoot, XBB_TEST_FAILURE: failure };
+      const child = spawn(process.execPath, ["--require", preload, path.join(ROOT, "scripts", "web-experience.js"), "maintain", "--local"], {
+        cwd: ROOT, windowsHide: true, env: environment, stdio: "ignore"
+      });
+      const completed = new Promise((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
+      try {
+        const deadline = Date.now() + 12000;
+        let recovered = false;
+        while (Date.now() < deadline) {
+          const counter = path.join(localRoot, "worker-count");
+          const logs = path.join(runtimeRoot, "supervisor.jsonl");
+          recovered = failure === "recover-web"
+            ? fs.existsSync(counter) && Number(fs.readFileSync(counter, "utf8")) === 2
+            : fs.existsSync(logs) && fs.readFileSync(logs, "utf8").includes('"status":"recovering"');
+          if (recovered) break;
+          await delay(20);
+        }
+        assert.ok(recovered, `${failure}: automatic recovery must be observable`);
+        const manager = JSON.parse(fs.readFileSync(path.join(runtimeRoot, "manager.json"), "utf8"));
+        assert.equal(manager.pid, child.pid);
+        const duplicate = spawn(process.execPath, [path.join(ROOT, "scripts", "web-experience.js"), "maintain", "--local"], {
+          cwd: ROOT, windowsHide: true, env: environment, stdio: "ignore"
+        });
+        assert.equal(await new Promise((resolve) => duplicate.once("exit", resolve)), 0, "A duplicate manager must not launch another worker");
+        const stop = spawn(process.execPath, [path.join(ROOT, "scripts", "web-experience.js"), "stop"], {
+          cwd: ROOT, windowsHide: true, env: environment, stdio: "ignore"
+        });
+        assert.equal(await new Promise((resolve) => stop.once("exit", resolve)), 0);
+        assert.equal(await completed, 0, "Intentional stop must terminate recovery as well as the worker");
+        assert.equal(JSON.parse(fs.readFileSync(path.join(runtimeRoot, "manager.json"), "utf8")).status, "stopped");
+        assert.equal(Number(fs.readFileSync(path.join(localRoot, "worker-count"), "utf8")), failure === "recover-web" ? 2 : 1,
+          "Manual stop must not leave a delayed restart behind");
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          const manager = JSON.parse(fs.readFileSync(path.join(runtimeRoot, "manager.json"), "utf8"));
+          fs.writeFileSync(path.join(runtimeRoot, "stop-request.json"), JSON.stringify({ managerInstance: manager.instance }));
+          await completed;
+        }
+      }
+    }
   } finally {
     fs.rmSync(temporary, { recursive: true, force: true });
   }
-  process.stdout.write(`${JSON.stringify({ success: true, supervisor: "web crash, tunnel crash, sibling cleanup, intentional stop, failure diagnostics" })}\n`);
+  process.stdout.write(`${JSON.stringify({ success: true, supervisor: "web crash, tunnel crash, sibling cleanup, failure diagnostics, automatic recovery, duplicate manager, intentional stop during running and recovery" })}\n`);
 }
 
 void run().catch((error) => { process.stderr.write(`${error.stack}\n`); process.exitCode = 1; });

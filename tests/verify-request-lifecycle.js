@@ -94,6 +94,15 @@ function callSyntheticQuery(f, month, id = `synthetic-query-${month}`, turn = f.
   await assert.rejects(life.promise, { code: REQUEST_DEADLINE_EXCEEDED });
   assert.equal(timers.size, 0);
 
+  const unlimited = createRequestLifecycle({ clock });
+  assert.equal(unlimited.deadline, Infinity);
+  assert.equal(timers.size, 0, "default analysis lifecycle must not create a timer");
+  now += 30 * 24 * 60 * 60 * 1000;
+  unlimited.throwIfStopped();
+  assert.equal(unlimited.remainingMs(), Infinity, "elapsed time must not expire a running analysis");
+  unlimited.resolve("completed after waiting");
+  assert.equal(await unlimited.promise, "completed after waiting");
+
   const f = fixture({ config: { agentTotalTimeoutMs: 25 } }); await f.agent.start();
   try {
     const already = new AbortController(); already.abort();
@@ -106,7 +115,7 @@ function callSyntheticQuery(f, month, id = `synthetic-query-${month}`, turn = f.
     const active = f.ask(undefined, { onProgress: () => new Promise(() => {}), onTiming: (event) => { timings.push(event); return new Promise(() => {}); } });
     await until(() => f.client.turns.length === 1, "observer must not prevent first model turn");
     const queueTimings = [];
-    const queued = f.ask("集团8月业绩排名", { onTiming: (event) => queueTimings.push(event) });
+    const queued = f.ask("集团8月业绩排名", { remainingMs: () => 25, onTiming: (event) => queueTimings.push(event) });
     await assert.rejects(queued, { code: REQUEST_DEADLINE_EXCEEDED });
     assert.equal(f.client.turns.length, 1, "expired different-route request must never start");
     assert.equal(f.client.interrupts.length, 0, "queued cancellation must preserve original owner");
@@ -241,8 +250,8 @@ function callSyntheticQuery(f, month, id = `synthetic-query-${month}`, turn = f.
         assert.ok(active.factGeneration > previousGeneration, "late uncertain query results must remain ineligible");
         for (const [name, value] of Object.entries(charged)) assert.equal(active[name], value, `${name} must not reset during recovery`);
         assert.deepEqual(facts.client.turns[1].params.input, originalReplay, "replay may contain only accepted inputs");
-        await facts.agent._timeoutTurn(facts.agent.sessions.get(facts.key), active);
-        if (confirmedFacts === "none") await assert.rejects(original, /处理超时/u);
+        await facts.agent._completeTurn(facts.agent.sessions.get(facts.key), { id: active.turnId, status: "failed" });
+        if (confirmedFacts === "none") await assert.rejects(original, /未生成可用最终答复/u);
         else {
           const result = await original;
           assert.doesNotMatch(result.answer, /999|2026-09/u, "fallback may use only confirmed original-scope facts");
@@ -250,29 +259,6 @@ function callSyntheticQuery(f, month, id = `synthetic-query-${month}`, turn = f.
         }
       } finally { await facts.agent.close(); }
     }
-  }
-
-  for (const confirmedFacts of [false, true]) {
-    const gate = pending();
-    const facts = fixture({ queryXbb: async (args) => syntheticPerformancePack(args.months[0], args.months[0] === "2026-08" ? 111 : 999) });
-    facts.client.steerTurn = (params) => { facts.client.steers.push(params); return gate.promise; };
-    await facts.agent.start();
-    try {
-      const original = facts.ask(confirmedFacts ? "集团2026年8月业绩排名" : "销帮帮2026年8月整体经营情况怎么样？");
-      await until(() => facts.client.turns.length === 1, "timeout-boundary original should start");
-      const correction = facts.ask("改为集团2026年9月业绩排名");
-      await until(() => facts.client.steers.length === 1, "timeout-boundary steer should remain unacknowledged");
-      await callSyntheticQuery(facts, "2026-09");
-      const session = facts.agent.sessions.get(facts.key);
-      await facts.agent._timeoutTurn(session, session.active);
-      await assert.rejects(correction, /处理超时/u);
-      if (confirmedFacts) {
-        const result = await original;
-        assert.match(result.answer, /111/u);
-        assert.doesNotMatch(result.answer, /999|2026-09/u);
-      } else await assert.rejects(original, /处理超时/u);
-      assert.equal(session.active, null);
-    } finally { await facts.agent.close(); }
   }
 
   for (const queryPhase of ["before-subscribe", "before-prefetch-response", "awaiting-cleanup"]) {
@@ -306,14 +292,14 @@ function callSyntheticQuery(f, month, id = `synthetic-query-${month}`, turn = f.
       await until(() => queryPhase === "awaiting-cleanup" ? queryCalls.length === 1 : pausedProgress, "old tool should pause at the intended boundary");
       const session = facts.agent.sessions.get(facts.key);
       const active = session.active;
-      active.generationRemainingMs = 321;
+      assert.equal(active.timeout, undefined);
       const deadline = active.deadlineAtMs;
       const chargedCalls = queryCalls.length;
       ack.reject(new Error("synthetic suspended-query ACK failure"));
       await assert.rejects(correction, /synthetic suspended-query ACK failure/u);
       await until(() => facts.client.turns.length === 2, "suspended tool owner should recover");
       assert.equal(active.inFlightToolCount, 1, "recovery must not release a still-unsettled tool slot");
-      assert.equal(active.generationRemainingMs, 321);
+      assert.equal(active.timeout, undefined);
       if (queryPhase === "awaiting-cleanup") assert.equal(queryCalls[0].signal.aborted, true);
       await callSyntheticQuery(facts, "2026-08", "blocked-new-query");
       assert.equal(queryCalls.length, chargedCalls, "new turn cannot launch a replacement while old cleanup is outstanding");
@@ -321,7 +307,7 @@ function callSyntheticQuery(f, month, id = `synthetic-query-${month}`, turn = f.
       await oldQuery;
       assert.equal(queryCalls.length, chargedCalls, "old progress continuation must not start an old-scope query after recovery");
       assert.equal(active.inFlightToolCount, 0);
-      assert.ok(active.generationRemainingMs <= 321, "old finally must not renew the new turn generation budget");
+      assert.equal(active.timeout, undefined, "late cleanup must not create a model deadline");
       assert.equal(active.deadlineAtMs, deadline);
       assert.equal(facts.client.responses.some((entry) => entry.id === "old-suspended-query"), false, "old-thread tool continuation must not emit a stale response");
       assert.equal(active.latestFactView?.facts.performance.summary.total ?? null, queryPhase === "before-prefetch-response" ? 111 : null);
@@ -360,7 +346,7 @@ function callSyntheticQuery(f, month, id = `synthetic-query-${month}`, turn = f.
       const session = facts.agent.sessions.get(facts.key);
       assert.equal(session.active.steerFactBoundary, null, "confirmed new owner must no longer use the old-owner snapshot");
       await callSyntheticQuery(facts, "2026-09", "confirmed-new-query");
-      await facts.agent._timeoutTurn(session, session.active);
+      await facts.agent._completeTurn(session, { id: session.active.turnId, status: "failed" });
       assert.match((await correction).answer, /999/u, "confirmed new owner may use its own fresh scope facts");
     } finally { await facts.agent.close(); }
   }
@@ -432,19 +418,16 @@ function callSyntheticQuery(f, month, id = `synthetic-query-${month}`, turn = f.
   const transfers = fixture(); await transfers.agent.start();
   try {
     const ownerAbort = new AbortController();
-    const original = transfers.ask(undefined, { signal: ownerAbort.signal, remainingMs: () => 90 });
-    await until(() => transfers.client.turns.length === 1, "budget test first turn should start");
+    const original = transfers.ask(undefined, { signal: ownerAbort.signal });
+    await until(() => transfers.client.turns.length === 1, "first turn should start");
     const session = transfers.agent.sessions.get(transfers.key);
-    const deadline = session.active.deadlineAtMs;
-    await pause(20);
-    const next = transfers.ask("补充说明时间复杂度", { remainingMs: () => 2000 });
+    const next = transfers.ask("补充说明时间复杂度");
     await original;
     ownerAbort.abort();
-    assert.equal(session.active.deadlineAtMs, deadline, "accepted steer must never extend absolute deadline");
-    assert.ok(session.active.generationRemainingMs < session.active.timeoutMs, "steer cannot renew generation budget");
+    await pause(100);
+    assert.equal(session.active.waiters[0].lifecycle.deadline, Infinity, "follow-up must remain unbounded");
     assert.equal(transfers.client.interrupts.length, 0, "settled predecessor signal cannot affect new owner");
-    await assert.rejects(next, (error) => error.code === REQUEST_DEADLINE_EXCEEDED || error.name === "AgentTurnTimeoutError");
-    assert.ok(performance.now() >= deadline - 5);
+    transfers.client.complete(); await next;
   } finally { await transfers.agent.close(); }
 
   // Integration: App Server plan notification -> bound in-memory state -> next input.

@@ -2,6 +2,24 @@
 
 const { CHART_AGENT_MODEL, CHART_AGENT_EFFORT } = require("./chart-agent-config.js");
 
+// 原生 V1 协作项在线上以 camelCase 枚举下发（spawnAgent / wait / pendingInit），
+// 落盘 rollout 则是 snake_case（spawn_agent / pending_init）。两种拼写都必须识别，
+// 否则等待子 Agent 的时间会被算进主 Agent 的生成预算，导致本轮被判超时。
+const SPAWN_TOOLS = Object.freeze(new Set(["spawnAgent", "spawn_agent"]));
+const FAILED_STATES = Object.freeze(new Set(["errored", "interrupted", "shutdown", "declined", "notFound", "not_found"]));
+
+function pickField(item, camel, snake) {
+  const value = item?.[camel];
+  return value === undefined ? item?.[snake] : value;
+}
+
+// 子 Agent 状态既可能是裸枚举字符串，也可能是 { status } 对象。
+function collabStateKind(state) {
+  const status = typeof state === "string" ? state : state?.status;
+  if (status === "completed") return "completed";
+  return FAILED_STATES.has(status) ? "interrupted" : null;
+}
+
 // Trust native parent/child metadata, never a model's claim that it delegated.
 class ChartAgentTracker {
   constructor(client) {
@@ -29,6 +47,26 @@ class ChartAgentTracker {
   }
 
   observe(item, scope) {
+    if (item?.type === "collabAgentToolCall" || item?.type === "CollabAgentToolCall") {
+      // Provider-compatible native V1 emits collaboration items rather than V2
+      // subAgentActivity. A dispatch completion is only a start; completion is
+      // trusted only after wait states AND fresh native thread metadata agree.
+      const sender = pickField(item, "senderThreadId", "sender_thread_id");
+      if (sender && sender !== scope.parentThreadId) return null;
+      let observed = null;
+      if (SPAWN_TOOLS.has(item.tool) && (!item.status || item.status === "completed")) {
+        const receivers = pickField(item, "receiverThreadIds", "receiver_thread_ids");
+        for (const id of (Array.isArray(receivers) ? receivers : []).slice(0, 12)) {
+          if (typeof id === "string") observed = this.observe({ type: "subAgentActivity", agentThreadId: id, kind: "started" }, scope) || observed;
+        }
+      }
+      const states = pickField(item, "agentsStates", "agents_states");
+      for (const [id, state] of Object.entries(states && typeof states === "object" ? states : {}).slice(0, 12)) {
+        const kind = collabStateKind(state);
+        if (kind) observed = this.observe({ type: "subAgentActivity", agentThreadId: id, kind }, scope) || observed;
+      }
+      return observed;
+    }
     if (item?.type !== "subAgentActivity" || typeof item.agentThreadId !== "string") return null;
     let child = this.children.get(item.agentThreadId);
     if (item.kind === "started" && !child) {
@@ -52,6 +90,24 @@ class ChartAgentTracker {
       if (this._matches(child, scope, "completed")) await this._verify(child);
     }));
     return matching.some((child) => this._matches(child, scope, "completed") && child.verified);
+  }
+
+  async readCompletedResult(threadId, scope) {
+    const child = this.children.get(threadId);
+    if (!this._matches(child, scope, "completed")) return null;
+    const { thread } = await this.client.request("thread/read", { threadId, includeTurns: true }, { timeoutMs: 10000 });
+    // Recheck the binding after I/O: cancellation, a new fact generation or a
+    // correction can invalidate the native child while thread/read is pending.
+    if (!this._matches(child, scope, "completed")
+        || thread?.id !== threadId || thread?.parentThreadId !== scope.parentThreadId
+        || thread?.model !== CHART_AGENT_MODEL || thread?.reasoningEffort !== CHART_AGENT_EFFORT || thread?.forkedFromId) return null;
+    const turn = thread.turns?.at(-1);
+    if (turn?.status !== "completed" || turn.error) return null;
+    const messages = (turn.items || []).filter((item) => item.type === "agentMessage" && typeof item.text === "string");
+    const message = messages.filter((item) => item.phase === "final_answer").at(-1)
+      || messages.filter((item) => item.phase == null).at(-1);
+    if (!message?.text.trim() || Buffer.byteLength(message.text, "utf8") > 256 * 1024) return null;
+    return message.text;
   }
 
   async stop() {

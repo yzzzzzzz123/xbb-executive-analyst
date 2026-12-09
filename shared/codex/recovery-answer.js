@@ -2,6 +2,8 @@
 
 const MAX_RECOVERY_ANSWER_BYTES = 18_000;
 const MAX_LABEL_BYTES = 192;
+// 事实合约要求核心排名至少保留前 10，恢复答案不得再压缩到前 5。
+const MAX_RANKING_ROWS = 10;
 const RECOVERABLE_FACT_DOMAINS = Object.freeze([
   "performance",
   "productSales",
@@ -16,6 +18,23 @@ const RECOVERABLE_SUMMARY_FIELDS = Object.freeze({
   delivery: Object.freeze(["deliveryCourseCount", "invitations", "bosses", "attributedPaidAmount"]),
   opportunities: Object.freeze(["createdCount", "expectedAmount", "wins", "wonAmount", "active", "forgottenCandidates"])
 });
+
+// 只允许固定分类进入客户可见文字，不透传上游错误正文。
+const RECOVERY_REASONS = Object.freeze({
+  turn_timeout: "本轮模型分析超过生成时限被中止",
+  ready_facts_rejected_by_model: "本轮模型没有基于已就绪的事实给出结论",
+  invalid_model_response: "本轮模型答复未通过校验",
+  turn_start_failed: "本轮模型任务未能启动",
+  turn_aborted: "本轮模型任务被中断",
+  turn_empty: "本轮模型没有返回内容",
+  turn_failed: "本轮模型任务未正常完成"
+});
+
+function recoveryCause(reason) {
+  const key = String(reason ?? "").slice(0, 64);
+  if (RECOVERY_REASONS[key]) return RECOVERY_REASONS[key];
+  return key.startsWith("turn_") ? RECOVERY_REASONS.turn_failed : "本轮模型分析未完成";
+}
 
 const TECHNICAL_REFUSAL_PATTERNS = Object.freeze([
   /(?:超过|超出).{0,24}(?:安全大小|大小|上下文|长度|token|令牌).{0,16}(?:限制|上限)/i,
@@ -165,11 +184,13 @@ function monthsLabel(scope) {
 
 function rankingLine(label, rows, valueField, formatter = count) {
   if (!Array.isArray(rows) || !rows.length) return null;
-  const values = rows.slice(0, 5).map((row, index) => `${index + 1}.${safeLabel(row?.company || row?.person?.name, "未命名")} ${formatter(row?.[valueField])}`);
-  return `${label}：${values.join("；")}`;
+  const shown = rows.slice(0, MAX_RANKING_ROWS);
+  const values = shown.map((row, index) => `${index + 1}.${safeLabel(row?.company || row?.person?.name, "未命名")} ${formatter(row?.[valueField])}`);
+  const omitted = rows.length - shown.length;
+  return `${label}（共 ${count(rows.length)} 家，展开前 ${count(shown.length)} 家）：${values.join("；")}${omitted > 0 ? `；其余 ${count(omitted)} 家未展开` : ""}`;
 }
 
-function buildVerifiedFallbackAnswer(pack) {
+function buildVerifiedFallbackAnswer(pack, options = {}) {
   if (!hasUsableFacts(pack)) throw new Error("没有可用于本地恢复回答的已校验事实。");
   const facts = pack.facts;
   const lines = [`${monthsLabel(pack.scope)}经营结论（本轮实时只读事实）：`];
@@ -218,12 +239,20 @@ function buildVerifiedFallbackAnswer(pack) {
     }
   }
 
-  lines.push("系统已保留完整汇总口径；上面仅压缩展示明细，不用截断明细反推总额。");
-  return limitUtf8(lines.join("\n"), MAX_RECOVERY_ANSWER_BYTES);
+  // 口径与限制说明必须留在末尾且不被长度上限截掉，否则降级答案会被误读成完整分析。
+  const notes = [
+    `口径：以上合计与各域汇总为完整口径，排名按前 ${count(MAX_RANKING_ROWS)} 位展开，不能用展开部分反推总额。`,
+    `限制：${recoveryCause(options?.reason)}，以上为系统按已校验实时事实生成的确定性摘要，不含模型的完整分析、成因判断与建议；需要完整分析请重新提问。`
+  ].join("\n");
+  const reserved = Buffer.byteLength(notes, "utf8") + 1;
+  const body = limitUtf8(lines.join("\n"), Math.max(0, MAX_RECOVERY_ANSWER_BYTES - reserved));
+  return `${body}\n${notes}`;
 }
 
 module.exports = {
   MAX_RECOVERY_ANSWER_BYTES,
+  MAX_RANKING_ROWS,
+  RECOVERY_REASONS,
   TECHNICAL_REFUSAL_PATTERNS,
   buildVerifiedFallbackAnswer,
   falseTechnicalRefusalReason,

@@ -8,6 +8,41 @@ let generation = 0;
 let busy = false;
 let serviceReady = false;
 let pendingRequest = null;
+let reconnecting = null;
+let currentSession = null;
+let serviceHealthVersion = 0;
+const reasoningLabels = { none: "不推理", low: "低", medium: "中", high: "高" };
+const reasoningPreferenceKey = "xbb-reasoning-effort-v2";
+let reasoningEfforts = [];
+let reasoningEffort = null;
+
+function updateReasoningControl() {
+  const slider = $("reasoning-strength");
+  const index = reasoningEfforts.indexOf(reasoningEffort);
+  $("reasoning-control").hidden = index < 0;
+  if (index < 0) return;
+  slider.max = String(reasoningEfforts.length - 1);
+  slider.value = String(index);
+  slider.disabled = busy;
+  slider.dataset.level = String(index);
+  slider.setAttribute("aria-valuetext", reasoningLabels[reasoningEffort]);
+  $("reasoning-value").textContent = reasoningLabels[reasoningEffort];
+}
+
+function configureReasoning(session) {
+  reasoningEfforts = (session.reasoning?.efforts || []).filter((effort) => Object.hasOwn(reasoningLabels, effort));
+  let saved = reasoningEffort;
+  try { saved = localStorage.getItem(reasoningPreferenceKey) || saved; } catch { /* Preferences are optional. */ }
+  reasoningEffort = reasoningEfforts.includes(saved) ? saved : session.reasoning?.default || "medium";
+  updateReasoningControl();
+}
+
+function applyServiceAvailability(health) {
+  serviceHealthVersion += 1;
+  if (currentSession) { currentSession.accepting = health.accepting !== false; currentSession.ready = health.ready; }
+  connection(health.ready && health.accepting !== false);
+  notice(health.accepting === false ? "管理员已暂停接收新分析，恢复接收后可继续提问。" : health.ready ? "" : "分析服务正在连接，连接完成后即可提问。");
+}
 
 function createRequestId() {
   if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
@@ -25,11 +60,35 @@ function element(tag, className, text) {
   if (text !== undefined) node.textContent = text;
   return node;
 }
+// 局域网 HTTP 入口不是安全上下文，navigator.clipboard 不存在；必须保留可用的本地复制路径。
+async function copyPlainText(text) {
+  const value = String(text ?? "");
+  if (!value) return false;
+  if (navigator.clipboard?.writeText) {
+    try { await navigator.clipboard.writeText(value); return true; } catch { /* 继续尝试本地回退 */ }
+  }
+  const area = document.createElement("textarea");
+  area.value = value;
+  area.setAttribute("readonly", "");
+  area.style.position = "fixed";
+  area.style.top = "-1000px";
+  area.style.opacity = "0";
+  document.body.append(area);
+  area.select();
+  area.setSelectionRange(0, area.value.length);
+  let copied = false;
+  try { copied = document.execCommand("copy"); } catch { copied = false; }
+  area.remove();
+  return copied;
+}
+function flashLabel(button, text, restore) {
+  button.textContent = text;
+  button.disabled = true;
+  setTimeout(() => { button.textContent = restore; button.disabled = false; }, 2000);
+}
 function notice(text = "") { $("notice").textContent = text; $("notice").hidden = !text; }
-function connection(ready, text) {
+function connection(ready) {
   serviceReady = ready;
-  $("connection-text").textContent = text || (ready ? "服务已连接" : "正在连接分析服务");
-  $("connection-dot").classList.toggle("offline", !ready);
   updateComposer();
 }
 function updateComposer() {
@@ -38,16 +97,20 @@ function updateComposer() {
   $("stop").disabled = !currentJob;
   $("send").disabled = !serviceReady || !$("question").value.trim();
   $("question").readOnly = busy;
+  updateReasoningControl();
 }
 function clearChat() {
   generation += 1; clearTimeout(polling); currentJob = null; busy = false; pendingRequest = null;
   $("messages").replaceChildren(); $("welcome").hidden = false; notice(); updateComposer();
 }
-function loginScreen(message = "") {
-  csrf = null; clearChat();
-  $("workspace").hidden = true; $("login-screen").hidden = false;
-  $("chart-dialog").close(); $("chart-large").removeAttribute("src");
-  $("login-error").textContent = message;
+async function connectWorkspace(message = "") {
+  if (reconnecting) return reconnecting;
+  reconnecting = (async () => {
+    try { await openWorkspace(await api("/api/session")); if (message) notice(message); }
+    catch (error) { connection(false); notice(error.message); }
+    finally { reconnecting = null; }
+  })();
+  return reconnecting;
 }
 async function api(url, body) {
   let response;
@@ -58,7 +121,11 @@ async function api(url, body) {
   } catch { throw new Error("连接暂时中断，请检查网络后重试。"); }
   const data = await response.json();
   if (!response.ok) {
-    if (response.status === 401 && url !== "/api/login") loginScreen("登录已过期，请重新输入访问码。");
+    if (response.status === 401 && url !== "/api/session" && url !== "/api/admin/login") {
+      csrf = null; clearChat(); connection(false);
+      $("chart-dialog").close(); $("chart-large").removeAttribute("src");
+      void connectWorkspace("已建立新的对话，可以继续提问。");
+    }
     throw Object.assign(new Error(data.error || "请求未完成，请重试。"), { status: response.status });
   }
   return data;
@@ -140,7 +207,11 @@ function displayJob(job, bubble) {
     const actions = element("div", "answer-actions");
     if (job.answer) {
       const copy = element("button", "", "复制文字"); copy.type = "button";
-      copy.addEventListener("click", async () => { try { await navigator.clipboard.writeText(job.answer); copy.textContent = "已复制"; } catch { copy.textContent = "请选中文字复制"; } }); actions.append(copy);
+      copy.addEventListener("click", async () => {
+        if (copy.disabled) return;
+        flashLabel(copy, await copyPlainText(job.answer) ? "已复制" : "复制失败", "复制文字");
+      });
+      actions.append(copy);
     }
     if (job.chartUrl) { const link = element("a", "", "下载经营图"); link.href = job.chartUrl; link.download = "经营分析.png"; actions.append(link); }
     if (job.status === "error") { const retry = element("button", "", "重新提问"); retry.type = "button"; retry.addEventListener("click", () => { $("question").value = job.question; updateComposer(); $("question").focus(); }); actions.append(retry); }
@@ -161,36 +232,41 @@ async function pollJob(id, bubble, turn) {
       displayJob({ status: "error", elapsedSeconds: 0, error: "这次分析已过期，请重新提问。", question: "" }, bubble);
       busy = false; currentJob = null; updateComposer(); return;
     }
-    notice("连接暂时中断，正在自动重连；分析仍会继续。"); connection(false, "正在重连");
+    notice("连接暂时中断，正在自动重连；分析仍会继续。"); connection(false);
   }
   polling = setTimeout(() => void pollJob(id, bubble, turn), 1500);
 }
 async function openWorkspace(session) {
-  csrf = session.csrf; $("login-screen").hidden = true; $("workspace").hidden = false;
-  $("access-code").value = ""; connection(session.ready); clearChat();
+  serviceHealthVersion += 1;
+  currentSession = session;
+  configureReasoning(session);
+  csrf = session.csrf; connection(session.ready && session.accepting !== false); clearChat();
+  window.dispatchEvent(new CustomEvent("xbb-session", { detail: session }));
   if (session.lastJob) {
     try {
       const job = await api(`/api/jobs/${session.lastJob}`);
       questionBubble(job.question); const bubble = answerBubble(); displayJob(job, bubble);
-      if (job.status === "running") { busy = true; currentJob = job.id; updateComposer(); void pollJob(job.id, bubble, generation); }
+      if (job.status === "running") {
+        if (reasoningEfforts.includes(job.reasoningEffort)) reasoningEffort = job.reasoningEffort;
+        busy = true; currentJob = job.id; updateComposer(); void pollJob(job.id, bubble, generation);
+      }
     } catch (error) { if (error.status !== 404) notice(error.message); }
   }
-  if (!session.ready) notice("分析服务正在连接，连接完成后即可提问。");
+  if (session.disabled) notice("当前体验空间已停用，请联系管理员。");
+  else if (session.accepting === false) notice("管理员已暂停接收新分析，已开始的任务会继续完成。恢复接收后可继续提问。");
+  else if (!session.ready) notice("分析服务正在连接，连接完成后即可提问。");
   $("question").focus();
 }
 
-$("login-form").addEventListener("submit", async (event) => {
-  event.preventDefault(); $("login-submit").disabled = true; $("login-error").textContent = "";
-  try { await openWorkspace(await api("/api/login", { code: $("access-code").value.trim() })); }
-  catch (error) { $("login-error").textContent = error.message; }
-  finally { $("login-submit").disabled = false; }
-});
 $("chat-form").addEventListener("submit", async (event) => {
   event.preventDefault(); const question = $("question").value.trim();
   if (!question || busy || !serviceReady) return;
   const turn = generation; busy = true; updateComposer(); notice();
   try {
-    if (!pendingRequest || pendingRequest.question !== question) pendingRequest = { question, requestId: createRequestId() };
+    const selectedEffort = reasoningEfforts.length ? reasoningEffort : undefined;
+    if (!pendingRequest || pendingRequest.question !== question || pendingRequest.reasoningEffort !== selectedEffort) {
+      pendingRequest = { question, requestId: createRequestId(), ...(selectedEffort === undefined ? {} : { reasoningEffort: selectedEffort }) };
+    }
     const job = await api("/api/messages", pendingRequest);
     if (turn !== generation) return;
     pendingRequest = null; $("question").value = "";
@@ -204,17 +280,34 @@ $("chat-form").addEventListener("submit", async (event) => {
   } }
 });
 $("question").addEventListener("input", updateComposer);
+$("reasoning-strength").addEventListener("input", (event) => {
+  if (busy) return;
+  const selected = reasoningEfforts[Number(event.target.value)];
+  if (!selected) return;
+  reasoningEffort = selected;
+  try { localStorage.setItem(reasoningPreferenceKey, selected); } catch { /* Keep the selection for this page. */ }
+  updateReasoningControl();
+});
 $("question").addEventListener("keydown", (event) => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); $("chat-form").requestSubmit(); } });
 for (const button of document.querySelectorAll("[data-question]")) button.addEventListener("click", () => { if (busy) return; $("question").value = button.dataset.question; updateComposer(); $("question").focus(); });
 $("stop").addEventListener("click", async () => { if (!currentJob) return; $("stop").disabled = true; try { await api(`/api/jobs/${currentJob}/cancel`, {}); } catch (error) { notice(error.message); $("stop").disabled = false; } });
-$("logout").addEventListener("click", async () => { try { await api("/api/logout", {}); loginScreen(); } catch (error) { notice(error.message); } });
+$("logout").addEventListener("click", async () => {
+  try {
+    await api("/api/logout", {}); csrf = null; clearChat(); connection(false);
+    $("chart-dialog").close(); $("chart-large").removeAttribute("src");
+    await connectWorkspace();
+  } catch (error) { notice(error.message); }
+});
 $("close-chart").addEventListener("click", () => $("chart-dialog").close());
 $("chart-dialog").addEventListener("close", () => $("chart-large").removeAttribute("src"));
 document.addEventListener("visibilitychange", () => { if (!document.hidden && csrf && !busy) void checkHealth(); });
 async function checkHealth() {
-  if (!csrf || busy) return;
-  try { const health = await api("/api/health"); connection(health.ready); if (health.ready) notice(); }
-  catch { connection(false, "连接已中断"); notice("体验服务暂时无法连接，请稍后再试。"); }
+  if (busy) return;
+  if (currentSession?.disabled) { await connectWorkspace(); return; }
+  if (!csrf) { await connectWorkspace(); return; }
+  const expected = serviceHealthVersion;
+  try { const health = await api("/api/health"); if (expected === serviceHealthVersion) applyServiceAvailability(health); }
+  catch { if (expected === serviceHealthVersion) { connection(false); notice("体验服务暂时无法连接，请稍后再试。"); } }
 }
 setInterval(() => void checkHealth(), 15000);
-void api("/api/session").then(openWorkspace).catch(() => loginScreen());
+void connectWorkspace();

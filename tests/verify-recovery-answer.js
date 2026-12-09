@@ -184,4 +184,39 @@ for (let budget = 0; budget <= 16; budget += 1) {
   assertValidBoundedUtf8(limitUtf8(`A😀B\uD800C`.repeat(20), budget), budget);
 }
 
+// 事实合约保留核心排名前 10，恢复答案必须原样展开，并说明本轮为何只是摘要。
+const rankingPack = {
+  status: "ready",
+  scope: { month: "2026-10", months: ["2026-10"] },
+  facts: {
+    performance: {
+      summary: {
+        total: 2_850_283.06, course: 415_907.95, consulting: 2_404_515.11, other: 29_860,
+        courseShare: 14.59, consultingShare: 84.36, otherShare: 1.05
+      },
+      ranking: Array.from({ length: 23 }, (_, index) => ({ company: `公司${index + 1}`, total: 100_000 - index }))
+    }
+  }
+};
+const rankedAnswer = buildVerifiedFallbackAnswer(rankingPack, { reason: "turn_timeout" });
+assert.match(rankedAnswer, /公司业绩前列（共 23 家，展开前 10 家）/);
+assert.match(rankedAnswer, /10\.公司10 ¥/);
+assert.doesNotMatch(rankedAnswer, /11\.公司11/);
+assert.match(rankedAnswer, /其余 13 家未展开/);
+assert.match(rankedAnswer, /限制：本轮模型分析超过生成时限被中止/);
+assert.match(rankedAnswer, /口径：以上合计与各域汇总为完整口径/);
+assert.ok(rankedAnswer.endsWith("需要完整分析请重新提问。"), "口径与限制说明必须留在答案末尾");
+assertValidBoundedUtf8(rankedAnswer);
+assert.equal(buildVerifiedFallbackAnswer(rankingPack, { reason: "turn_timeout" }), rankedAnswer, "同一原因的恢复答案必须确定性稳定");
+assert.notEqual(buildVerifiedFallbackAnswer(rankingPack, { reason: "invalid_model_response" }), rankedAnswer, "不同降级原因必须给出不同限制说明");
+assert.match(buildVerifiedFallbackAnswer(rankingPack), /限制：本轮模型分析未完成/);
+assert.match(buildVerifiedFallbackAnswer(rankingPack, { reason: "turn_weird_status" }), /限制：本轮模型任务未正常完成/);
+assert.doesNotMatch(buildVerifiedFallbackAnswer(rankingPack, { reason: "../../etc/passwd" }), /passwd/);
+
+// 触到长度上限时也要保住末尾说明，否则降级答案会被误读成完整分析。
+const pressuredNotes = buildVerifiedFallbackAnswer(pressurePack, { reason: "turn_timeout" });
+assertValidBoundedUtf8(pressuredNotes);
+assert.ok(pressuredNotes.endsWith("需要完整分析请重新提问。"), "长度上限不得截掉口径与限制说明");
+assert.match(pressuredNotes, /口径：以上合计与各域汇总为完整口径/);
+
 console.log("verify-recovery-answer: ok");

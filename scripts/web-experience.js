@@ -13,6 +13,7 @@ const ROOT = path.resolve(__dirname, "..");
 const DIRECTORY = requireOutsideProject(path.join(defaultLocalRoot(), "web"), "网页运行目录");
 const CONFIG = path.join(DIRECTORY, "config.json");
 const STATE = path.join(DIRECTORY, "runtime.json");
+const MANAGER = path.join(DIRECTORY, "manager.json");
 const STOP = path.join(DIRECTORY, "stop-request.json");
 const TUNNEL = path.join(DIRECTORY, "bin", "cloudflared.exe");
 const TUNNEL_SHA256 = "2837888cc0f5d58f15b6dc478376de90b4d3ba5241c7947455d1e0a0df429712";
@@ -120,16 +121,78 @@ async function supervise() {
   } catch { logStatus({ status: "failed", instance: state.instance, reason: "startup_failed" }); await stop("failed"); }
 }
 
+// Keep recovery inside the task-owned process. On-demand Task Scheduler runs
+// on this machine have exited with code 1 without scheduling their retry.
+async function maintain() {
+  const previous = read(MANAGER);
+  if (previous?.status === "running" && alive(previous.pid)) return;
+  const manager = { instance: crypto.randomUUID(), pid: process.pid, status: "running", childPid: null, startedAt: new Date().toISOString() };
+  write(MANAGER, manager);
+  let stopping = false;
+  let failures = 0;
+  const stopRequested = () => stopping || read(STOP)?.managerInstance === manager.instance;
+  const requestStop = () => { stopping = true; };
+  process.on("SIGINT", requestStop);
+  process.on("SIGTERM", requestStop);
+  const timer = setInterval(() => {
+    if (!stopRequested()) return;
+    stopping = true;
+    const state = read(STATE);
+    if (state?.pid === manager.childPid && !["stopped", "failed"].includes(state.status)) {
+      write(STOP, { instance: state.instance, managerInstance: manager.instance });
+    }
+  }, 250);
+  try {
+    while (!stopRequested()) {
+      const current = read(STATE);
+      if (current && alive(current.pid) && !["stopped", "failed"].includes(current.status)) break;
+      const startedAt = Date.now();
+      const child = spawn(process.execPath, [__filename, "supervise", ...(process.argv.includes("--local") ? ["--local"] : [])], {
+        cwd: ROOT, windowsHide: true, stdio: "ignore"
+      });
+      manager.childPid = child.pid || null;
+      write(MANAGER, manager);
+      const result = await new Promise((resolve) => {
+        child.once("error", () => resolve({ code: 1, signal: null }));
+        child.once("exit", (code, signal) => resolve({ code, signal }));
+      });
+      if (stopRequested() || result.code === 0) break;
+      failures = Date.now() - startedAt >= 5 * 60 * 1000 ? 1 : failures + 1;
+      const retryMs = Math.min(60000, 2000 * 2 ** Math.min(failures - 1, 5));
+      logStatus({ status: "recovering", reason: "supervisor_exited", code: result.code, signal: result.signal, retryMs });
+      const retryAt = Date.now() + retryMs;
+      while (!stopRequested() && Date.now() < retryAt) await delay(Math.min(250, retryAt - Date.now()));
+    }
+  } finally {
+    clearInterval(timer);
+    process.off("SIGINT", requestStop);
+    process.off("SIGTERM", requestStop);
+    manager.status = "stopped";
+    write(MANAGER, manager);
+  }
+}
+
 async function main() {
   if (process.platform !== "win32") throw new Error("体验服务需要在已有模型登录和只读凭据的 Windows 用户下运行。");
   const action = process.argv[2] || "status";
   fs.mkdirSync(DIRECTORY, { recursive: true, mode: 0o700 });
   if (action === "supervise") { await supervise(); return; }
+  if (action === "maintain") { await maintain(); return; }
   const existing = read(STATE);
   if (action === "status") {
     process.stdout.write(`${JSON.stringify(existing ? { ...existing, ready: await health(existing) } : { status: "not_started" })}\n`); return;
   }
   if (action === "stop") {
+    const manager = read(MANAGER);
+    if (manager?.status === "running" && alive(manager.pid)) {
+      write(STOP, { ...(existing?.pid === manager.childPid ? { instance: existing.instance } : {}), managerInstance: manager.instance });
+      const deadline = Date.now() + 25000;
+      while (Date.now() < deadline) {
+        if (!alive(manager.pid) || read(MANAGER)?.status === "stopped") { process.stdout.write("体验服务与自动恢复进程已停止。\n"); return; }
+        await delay(250);
+      }
+      throw new Error("停止请求已发出，服务仍在清理本轮查询，请用 web:status 确认。");
+    }
     if (!existing || !alive(existing.pid) || ["stopped", "failed"].includes(existing.status)) { process.stdout.write("体验服务已停止。\n"); return; }
     write(STOP, { instance: existing.instance });
     const deadline = Date.now() + 25000;
@@ -137,15 +200,17 @@ async function main() {
     throw new Error("停止请求已发出，服务仍在清理本轮查询，请用 web:status 确认。");
   }
   if (!["start", "local"].includes(action)) throw new Error("支持 start、local、status、stop。");
+  const manager = read(MANAGER);
+  if (manager?.status === "running" && alive(manager.pid)) {
+    process.stdout.write(`${JSON.stringify({ status: existing?.status || "recovering", url: existing?.publicOrigin || read(CONFIG)?.publicOrigin, note: "服务已由后台自动恢复进程管理。" })}\n`); return;
+  }
   if (existing && alive(existing.pid) && !["stopped", "failed"].includes(existing.status)) {
-    process.stdout.write(`${JSON.stringify({ status: existing.status, url: existing.publicOrigin, note: "服务已启动。访问码仅首次启动时显示；重启会生成新码。" })}\n`); return;
+    process.stdout.write(`${JSON.stringify({ status: existing.status, url: existing.publicOrigin, note: "服务已启动，打开链接即可进入经营问答。" })}\n`); return;
   }
   if (action === "start") await installTunnel();
-  const code = `XBB-${crypto.randomBytes(15).toString("hex").match(/.{1,5}/g).join("-")}`;
-  const config = { schemaVersion: "1.0", port: 8091, publicOrigin: "http://127.0.0.1:8091",
-    invitations: [{ id: "invited-customers", codeHash: digest(code), scope: "all", expiresAt: new Date(Date.now() + 7 * 86400000).toISOString() }] };
+  const config = { schemaVersion: "1.0", port: 8091, publicOrigin: "http://127.0.0.1:8091" };
   write(CONFIG, config);
-  const supervisor = spawn(process.execPath, [__filename, "supervise", ...(action === "local" ? ["--local"] : [])], {
+  const supervisor = spawn(process.execPath, [__filename, "maintain", ...(action === "local" ? ["--local"] : [])], {
     cwd: ROOT, windowsHide: true, detached: true, stdio: "ignore"
   });
   supervisor.unref();
@@ -153,14 +218,16 @@ async function main() {
   const deadline = Date.now() + 200000;
   while (Date.now() < deadline) {
     const state = read(STATE);
-    if (state?.pid === supervisor.pid && state.status === "ready") {
-      process.stdout.write(`${JSON.stringify({ url: state.publicOrigin, accessCode: code, expiresAt: config.invitations[0].expiresAt, scope: "集团全部公司只读", stop: "npm run web:stop" }, null, 2)}\n`); return;
+    const owner = read(MANAGER);
+    if (owner?.pid === supervisor.pid && state?.pid === owner.childPid && state.status === "ready") {
+      process.stdout.write(`${JSON.stringify({ url: state.publicOrigin, scope: "集团全部公司只读", stop: "npm run web:stop" }, null, 2)}\n`); return;
     }
-    if (state?.pid === supervisor.pid && state.status === "failed") throw new Error("体验服务启动失败，请查看仓库外的 web/service.log。");
+    if (!alive(supervisor.pid)) throw new Error("体验服务启动失败，请查看仓库外的 web/service.log。");
     await delay(1000);
   }
+  const owner = read(MANAGER);
   const state = read(STATE);
-  if (state?.pid === supervisor.pid) write(STOP, { instance: state.instance });
+  if (owner?.pid === supervisor.pid) write(STOP, { ...(state?.pid === owner.childPid ? { instance: state.instance } : {}), managerInstance: owner.instance });
   throw new Error("启动超时，已请求停止本次入口。");
 }
 

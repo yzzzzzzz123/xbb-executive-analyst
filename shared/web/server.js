@@ -5,19 +5,44 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { createWebAccess } = require("../security/web-access.js");
+const { WebAccounts } = require("../security/web-accounts.js");
+const { AnalysisServiceControl } = require("./service-control.js");
+const { PPIO_MODEL, PPIO_EFFORT, PPIO_REASONING_EFFORTS } = require("../model-policy.js");
 const { sanitizeAgentText } = require("../security/output-sanitizer.js");
 const { createRequestLifecycle } = require("../codex/request-lifecycle.js");
 const { PersistentCodexAgent } = require("../codex/persistent-agent.js");
 const { InvitedWebClient } = require("../codex/invited-web-client.js");
 const { buildThreadInstructions } = require("../codex/thread-instructions.js");
+const { safeFatalCode, safeIsolationReason } = require("../codex/fatal-error.js");
 const { loadWebConfig } = require("./config.js");
 const { renderChart } = require("./chart-image.js");
 
-const ASSETS = Object.freeze({ "/": ["index.html", "text/html; charset=utf-8"], "/app.css": ["app.css", "text/css; charset=utf-8"], "/app.js": ["app.js", "text/javascript; charset=utf-8"] });
+const ASSETS = Object.freeze({ "/": ["index.html", "text/html; charset=utf-8"], "/app.css": ["app.css", "text/css; charset=utf-8"], "/app.js": ["app.js", "text/javascript; charset=utf-8"], "/accounts.js": ["accounts.js", "text/javascript; charset=utf-8"], "/accounts.css": ["accounts.css", "text/css; charset=utf-8"] });
 const COOKIE = "xbb_web_session";
+const BROWSER_COOKIE = "xbb_web_browser";
 const JOB_TTL = 60 * 60 * 1000;
 const MAX_CHART_BYTES = 40 * 1024 * 1024;
 const fail = (status, message) => Object.assign(new Error(message), { status });
+// 诊断只允许固定分类，避免把问题、答案或上游错误正文写进日志。
+const LOGGED_TURN_STATUSES = Object.freeze(new Set(["turn_completed", "turn_failed", "answer_recovered", "context_invalidated"]));
+const SAFE_STATUS_PATTERN = /^[a-z_]{1,40}$/;
+const SAFE_REASON_PATTERN = /^[a-z0-9_]{1,48}$/;
+
+// 单轮诊断行：只输出允许列表内的固定分类，降级原因必须可追溯，但不得携带问题、答案或上游错误正文。
+function turnActivityLog(event, at = new Date().toISOString()) {
+  const turnStatus = typeof event?.status === "string" && SAFE_STATUS_PATTERN.test(event.status)
+    && LOGGED_TURN_STATUSES.has(event.status) ? event.status : null;
+  if (!turnStatus) return null;
+  const reason = typeof event?.reason === "string" && SAFE_REASON_PATTERN.test(event.reason) ? event.reason : null;
+  const elapsedMs = Number.isFinite(event?.elapsedMs) ? Math.max(0, Math.floor(event.elapsedMs)) : null;
+  // 只记录数值与布尔：区分“上游停滞”（正文 0 字节）与“图表子 Agent 仍在运行”。
+  const finalTextBytes = Number.isFinite(event?.finalTextBytes) ? Math.max(0, Math.floor(event.finalTextBytes)) : null;
+  const chartAgentRunning = typeof event?.chartAgentRunning === "boolean" ? event.chartAgentRunning : null;
+  return `${JSON.stringify({ at, status: "web_turn_activity", turnStatus,
+    ...(reason ? { reason } : {}), ...(elapsedMs === null ? {} : { elapsedMs }),
+    ...(finalTextBytes === null ? {} : { finalTextBytes }),
+    ...(chartAgentRunning === null ? {} : { chartAgentRunning }) })}\n`;
+}
 
 async function readJson(req) {
   if (!/^application\/json(?:\s*;|$)/i.test(req.headers["content-type"] || "")) throw fail(415, "请使用 JSON 请求。");
@@ -34,7 +59,7 @@ async function readJson(req) {
   return value;
 }
 
-function createWebServer({ config, agent, renderImage = renderChart, isReady = () => true, now = Date.now, requestTimeoutMs = 20 * 60 * 1000 }) {
+function createWebServer({ config, agent, accountStore, renderImage = renderChart, isReady = () => true, now = Date.now }) {
   const origin = new URL(config.publicOrigin);
   const secureCookie = origin.protocol === "https:";
   const jobs = new Map();
@@ -42,14 +67,24 @@ function createWebServer({ config, agent, renderImage = renderChart, isReady = (
   let imageBytes = 0;
   let closed = false;
   let activeCount = 0;
+  const accounts = accountStore || new WebAccounts(config.accountsPath, now);
+  const serviceControl = new AnalysisServiceControl(accounts);
+  function serviceView() {
+    const counts = { running: 0, done: 0, error: 0, cancelled: 0 };
+    for (const job of jobs.values()) if (Object.hasOwn(counts, job.status)) counts[job.status] += 1;
+    return { ...serviceControl.current(), ready: isReady(), jobs: counts, active: activeCount,
+      capacity: 4, model: PPIO_MODEL, effort: PPIO_EFFORT, history: serviceControl.history(),
+      observed_at: new Date(now()).toISOString() };
+  }
   function discard(job) {
     if (job.status === "running") job.lifecycle.cancel();
     if (job.image) imageBytes -= job.image.length;
     job.image = null;
     jobs.delete(job.id);
   }
-  const access = createWebAccess({ invitations: config.invitations, now, onRevoke(session) {
-    for (const job of jobs.values()) if (job.owner === session.id) discard(job);
+  const access = createWebAccess({ accounts, now, onRevoke(session, reason) {
+    if (reason === "expired" || reason === "switch") return;
+    for (const job of jobs.values()) if (job.owner === session.accountId) discard(job);
   } });
   function sweep() {
     access.sweep();
@@ -64,21 +99,33 @@ function createWebServer({ config, agent, renderImage = renderChart, isReady = (
     if (!item || now() - item.since > 60000) { item = { since: now(), count: 0 }; loginLimits.set(key, item); }
     if (++item.count > limit) throw fail(429, "尝试次数较多，请一分钟后再试。");
   }
-  function cookie(value, ttl = 8 * 60 * 60) {
-    return `${COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${ttl}${secureCookie ? "; Secure" : ""}`;
+  function cookie(value, ttl = 8 * 60 * 60, name = COOKIE) {
+    return `${name}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${ttl}${secureCookie ? "; Secure" : ""}`;
   }
-  function sessionFor(req) {
+  function browserAccount(req, res) {
+    const match = new RegExp(`(?:^|;\\s*)${BROWSER_COOKIE}=([A-Za-z0-9_-]{43})(?:;|$)`).exec(req.headers.cookie || "");
+    const browser = match?.[1] || crypto.randomBytes(32).toString("base64url");
+    if (!match) res.appendHeader("Set-Cookie", cookie(browser, 365 * 86400, BROWSER_COOKIE));
+    return accounts.browser(browser);
+  }
+  function setSession(res, session) { res.appendHeader("Set-Cookie", cookie(session.id, Math.floor((session.expiresAt - now()) / 1000))); }
+  function sessionFor(req, required = true, allowDisabled = false) {
     const match = new RegExp(`(?:^|;\\s*)${COOKIE}=([A-Za-z0-9_-]{43})(?:;|$)`).exec(req.headers.cookie || "");
     const session = access.get(match?.[1]);
-    if (!session) throw fail(401, "请使用访问码进入体验。");
+    if (!session && required) throw fail(401, "会话已过期，请刷新页面继续。");
+    if (session && !allowDisabled && !accounts.get(session.accountId)?.enabled) throw fail(403, "当前体验空间已停用，请联系管理员。");
     return session;
   }
   function sessionView(session) {
-    return { authenticated: true, csrf: session.csrf, scopeLabel: "集团全部公司 · 只读", expiresAt: session.expiresAt, lastJob: session.lastJob, ready: isReady() };
+    const account = accounts.publicAccount(accounts.get(session.accountId));
+    return { authenticated: true, csrf: session.csrf, account, role: account.role, browser_accounts: true,
+      scopeLabel: "集团全部公司 · 只读", expiresAt: session.expiresAt, lastJob: account.enabled ? session.lastJob : null,
+      disabled: !account.enabled, ready: account.enabled && isReady(), accepting: serviceControl.current().accepting,
+      reasoning: { default: PPIO_EFFORT, efforts: PPIO_REASONING_EFFORTS } };
   }
   function publicJob(job) {
     return {
-      id: job.id, status: job.status, question: job.question,
+      id: job.id, status: job.status, question: job.question, reasoningEffort: job.reasoningEffort,
       elapsedSeconds: Math.max(0, Math.floor(((job.finishedAt || now()) - job.createdAt) / 1000)),
       progress: job.progress, answer: job.answer || null, error: job.error || null,
       chartUrl: job.image ? `/api/jobs/${job.id}/chart` : null
@@ -93,8 +140,8 @@ function createWebServer({ config, agent, renderImage = renderChart, isReady = (
     if (/正在读取|正在准备本次读取/.test(text)) return "正在读取授权范围内的数据";
     return "正在分析你的问题";
   }
-  function newJob(session, question, requestId) {
-    if (access.get(session.id) !== session) throw fail(401, "登录已过期，请重新输入访问码。");
+  function newJob(session, question, requestId, reasoningEffort) {
+    if (access.get(session.id) !== session) throw fail(401, "会话已过期，请刷新页面继续。");
     if (session.activeJob) throw fail(409, "当前分析尚未完成，可以先停止，再发送新问题。");
     if (activeCount >= 4) throw fail(429, "当前体验较忙，请稍后再试。");
     session.messageTimes = session.messageTimes.filter((t) => now() - t < 60000);
@@ -104,20 +151,21 @@ function createWebServer({ config, agent, renderImage = renderChart, isReady = (
       const oldest = [...jobs.values()].find((job) => job.status !== "running");
       if (oldest) discard(oldest); else throw fail(429, "当前体验较忙，请稍后再试。");
     }
-    const lifecycle = createRequestLifecycle({ timeoutMs: requestTimeoutMs });
-    const job = { id: crypto.randomUUID(), requestId, owner: session.id, principalKey: session.principalKey,
-      question, createdAt: now(), finishedAt: null, status: "running", progress: "正在分析你的问题", lifecycle, image: null };
+    const lifecycle = createRequestLifecycle();
+    const job = { id: crypto.randomUUID(), requestId, owner: session.accountId, principalKey: session.principalKey,
+      question, reasoningEffort, createdAt: now(), finishedAt: null, status: "running", progress: "正在分析你的问题", lifecycle, image: null };
     jobs.set(job.id, job);
     session.activeJob = job.id;
     session.lastJob = job.id;
     session.messageTimes.push(now());
     activeCount += 1;
-    const current = () => !closed && !lifecycle.signal.aborted && access.get(session.id) === session
+    const current = () => !closed && !lifecycle.signal.aborted && accounts.get(session.accountId)?.enabled
+      && (session.role !== "admin" || accounts.get(session.accountId)?.revision === session.accountRevision)
       && session.principalKey === job.principalKey && jobs.get(job.id) === job;
     void (async () => {
       try {
         const result = await lifecycle.wait(() => agent.answer({
-          question, access: session.access, principalKey: job.principalKey, messageId: job.id,
+          question, reasoningEffort, access: session.access, principalKey: job.principalKey, messageId: job.id,
           signal: lifecycle.signal, remainingMs: lifecycle.remainingMs,
           onProgress: (text) => { if (current()) job.progress = progressText(text); }
         }));
@@ -178,29 +226,52 @@ function createWebServer({ config, agent, renderImage = renderChart, isReady = (
       if (url.search) throw fail(400, "请勿在链接中附带凭据或参数。");
       if (req.method === "GET" && ASSETS[url.pathname]) {
         const [file, type] = ASSETS[url.pathname];
-        res.writeHead(200, { "Content-Type": type });
+        // 客户浏览器必须每次校验，界面修复后不依赖手动强制刷新即可生效。
+        res.writeHead(200, { "Content-Type": type, "Cache-Control": "no-cache" });
         res.end(fs.readFileSync(path.join(__dirname, "assets", file)));
         return;
       }
-      if (req.method === "GET" && url.pathname === "/api/health") { json(200, { ready: isReady() }); return; }
-      if (req.method === "POST" && url.pathname === "/api/login") {
-        rate("global", 120);
-        // Cloudflare overwrites this header; without the tunnel use the loopback
-        // address. Global throttling still applies if this value is spoofed.
-        rate(String(req.headers["cf-connecting-ip"] || req.socket.remoteAddress).slice(0, 64), 12);
-        const body = await readJson(req);
-        if (Object.keys(body).some((k) => k !== "code")) throw fail(400, "请求字段无效。");
-        const session = access.login(body.code);
-        if (!session) throw fail(401, "访问码不正确或已过期，请联系邀请人。");
-        try { access.revoke(sessionFor(req).id); } catch {}
-        res.setHeader("Set-Cookie", cookie(session.id, Math.floor((session.expiresAt - now()) / 1000)));
+      if (req.method === "GET" && url.pathname === "/api/health") { json(200, { ready: isReady(), accepting: serviceControl.current().accepting }); return; }
+      if (req.method === "GET" && url.pathname === "/api/session") {
+        let session = sessionFor(req, false, true);
+        if (!session) {
+          rate("global", 120);
+          // Only new browser sessions consume the creation limit; refreshes reuse the cookie.
+          rate(String(req.headers["cf-connecting-ip"] || req.socket.remoteAddress).slice(0, 64), 12);
+          session = access.open(browserAccount(req, res));
+          setSession(res, session);
+        }
         json(200, sessionView(session)); return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/admin/login") {
+        const shell = sessionFor(req, true, true);
+        if (req.headers["x-csrf-token"] !== shell.csrf) throw fail(403, "页面验证已失效，请刷新后重试。");
+        rate("admin-global", 120); rate("admin:" + String(req.headers["cf-connecting-ip"] || req.socket.remoteAddress).slice(0, 64), 8);
+        const body = await readJson(req);
+        if (Object.keys(body).some((key) => !["username", "password"].includes(key))) throw fail(400, "登录字段无效。");
+        const admin = await accounts.authenticate(body.username, body.password);
+        if (access.get(shell.id) !== shell) throw fail(401, "会话已变化，请重新登录。");
+        access.revoke(shell.id, "switch");
+        const loggedIn = access.open(admin); setSession(res, loggedIn); json(200, sessionView(loggedIn)); return;
       }
       const session = sessionFor(req);
       if (req.method === "POST" && req.headers["x-csrf-token"] !== session.csrf) throw fail(403, "页面验证已失效，请刷新后重试。");
-      if (req.method === "GET" && url.pathname === "/api/session") { json(200, sessionView(session)); return; }
+      if (url.pathname === "/api/accounts" || url.pathname === "/api/admin/password") throw fail(404, "此功能已移除。");
+      if (url.pathname === "/api/admin/analysis-service") {
+        accounts.requireAdmin(session);
+        if (req.method === "POST") {
+          const body = await readJson(req);
+          if (access.get(session.id) !== session) throw fail(401, "会话已变化，请重新登录。");
+          serviceControl.save(body, session);
+        }
+        json(200, serviceView()); return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/admin/logout") {
+        accounts.requireAdmin(session); access.revoke(session.id, "switch");
+        const customer = access.open(browserAccount(req, res)); setSession(res, customer); json(200, sessionView(customer)); return;
+      }
       if (req.method === "POST" && url.pathname === "/api/logout") {
-        access.revoke(session.id); res.setHeader("Set-Cookie", cookie("", 0)); json(200, { ok: true }); return;
+        access.reset(session); access.revoke(session.id); res.appendHeader("Set-Cookie", cookie("", 0)); json(200, { ok: true }); return;
       }
       if (req.method === "POST" && url.pathname === "/api/reset") {
         session.resetTimes = session.resetTimes.filter((t) => now() - t < 60000);
@@ -211,17 +282,23 @@ function createWebServer({ config, agent, renderImage = renderChart, isReady = (
         if (!isReady()) throw fail(503, "分析服务正在连接，请稍后重试。");
         const principalKey = session.principalKey;
         const body = await readJson(req);
-        if (access.get(session.id) !== session) throw fail(401, "登录已过期，请重新输入访问码。");
+        if (access.get(session.id) !== session) throw fail(401, "会话已过期，请刷新页面继续。");
         if (session.principalKey !== principalKey) throw fail(409, "对话已更新，请在当前对话重新发送问题。");
-        if (Object.keys(body).some((k) => !["question", "requestId"].includes(k)) || typeof body.question !== "string"
+        if (Object.keys(body).some((k) => !["question", "requestId", "reasoningEffort"].includes(k)) || typeof body.question !== "string"
           || !body.question.trim() || body.question.length > 4000 || !/^[a-f0-9-]{36}$/.test(body.requestId || "")) throw fail(400, "请输入 1–4000 字的问题。");
-        const existing = [...jobs.values()].find((job) => job.owner === session.id && job.requestId === body.requestId);
-        if (existing) { json(202, publicJob(existing)); return; }
-        json(202, publicJob(newJob(session, body.question.trim(), body.requestId))); return;
+        const reasoningEffort = body.reasoningEffort === undefined ? PPIO_EFFORT : body.reasoningEffort;
+        if (!PPIO_REASONING_EFFORTS.includes(reasoningEffort)) throw fail(400, "请选择有效的推理强度。");
+        const existing = [...jobs.values()].find((job) => job.owner === session.accountId && job.principalKey === session.principalKey && job.requestId === body.requestId);
+        if (existing) {
+          if (existing.question !== body.question.trim() || existing.reasoningEffort !== reasoningEffort) throw fail(409, "问题或推理强度已改变，请重新发送。");
+          json(202, publicJob(existing)); return;
+        }
+        if (!serviceControl.current().accepting) throw fail(503, "管理员已暂停接收新分析，请稍后重试。已开始的分析会继续完成。");
+        json(202, publicJob(newJob(session, body.question.trim(), body.requestId, reasoningEffort))); return;
       }
       const match = /^\/api\/jobs\/([a-f0-9-]{36})(?:\/(cancel|chart))?$/.exec(url.pathname);
       const job = match ? jobs.get(match[1]) : null;
-      if (!job || job.owner !== session.id || job.principalKey !== session.principalKey) throw fail(404, "内容不存在或已过期。");
+      if (!job || job.owner !== session.accountId || job.principalKey !== session.principalKey) throw fail(404, "内容不存在或已过期。");
       if (req.method === "POST" && match[2] === "cancel") {
         job.lifecycle.cancel(); json(200, { ok: true }); return;
       }
@@ -237,11 +314,14 @@ function createWebServer({ config, agent, renderImage = renderChart, isReady = (
     }
   });
   server.on("clientError", (_error, socket) => socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"));
-  server.on("close", () => { closed = true; clearInterval(janitor); access.close(); });
+  let accountsClosed = false;
+  function closeAccounts() { if (!accountStore && !accountsClosed) { accountsClosed = true; accounts.close(); } }
+  server.on("close", () => { closed = true; clearInterval(janitor); access.close(); closeAccounts(); });
   return { server, async close() {
     closed = true; clearInterval(janitor); access.close();
     server.closeIdleConnections();
     if (server.listening) await new Promise((resolve) => server.close(resolve));
+    else closeAccounts();
   } };
 }
 
@@ -261,10 +341,17 @@ async function main() {
     const hardStop = setTimeout(() => process.exit(1), 15000); hardStop.unref();
     await app.close(); await agent.close().catch(() => {}); clearTimeout(hardStop);
   };
-  agent.on("fatal", () => {
-    process.stderr.write(`${JSON.stringify({ at: new Date().toISOString(), status: "web_agent_failed" })}\n`);
+  agent.on("fatal", (event) => {
+    const fatalCode = safeFatalCode(event?.fatalCode) || "unknown";
+    const isolationReason = fatalCode.startsWith("runner_") ? safeIsolationReason(event?.isolationReason) : null;
+    process.stderr.write(`${JSON.stringify({ at: new Date().toISOString(), status: "web_agent_failed", fatalCode,
+      ...(isolationReason ? { isolationReason } : {}) })}\n`);
     ready = false;
     void stop().then(() => { process.exitCode = 1; process.disconnect?.(); });
+  });
+  agent.on("activity", (event) => {
+    const line = turnActivityLog(event);
+    if (line) process.stderr.write(line);
   });
   process.on("SIGINT", () => void stop());
   process.on("SIGTERM", () => void stop());
@@ -281,4 +368,4 @@ async function main() {
 }
 
 if (require.main === module) void main();
-module.exports = { createWebServer };
+module.exports = { createWebServer, turnActivityLog };

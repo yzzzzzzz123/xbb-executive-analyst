@@ -14,6 +14,7 @@ async function main() {
   const runtimePath = path.join(process.env.LOCALAPPDATA, "Codex", "xbb-executive-analyst", "bot-config.json");
   const stored = JSON.parse(fs.readFileSync(runtimePath, "utf8").replace(/^\uFEFF/, ""));
   const config = {
+    inferenceProvider: "ppio",
     projectRoot: path.resolve(__dirname, ".."),
     codexCommand: stored.codexCommand,
     codexProxyUrl: stored.codexProxyUrl,
@@ -40,7 +41,7 @@ async function main() {
     await client.connect();
     client.on("serverRequest", (request) => client.reject(request.id, "Tools are not needed for this synthetic context test."));
     const thread = await client.startThread({
-      model: "gpt-6-astra", allowProviderModelFallback: false,
+      model: "deepseek-v4-1-flash", allowProviderModelFallback: false,
       cwd: config.projectRoot, approvalPolicy: "never", sandbox: "read-only",
       ephemeral: true, config: modelContextConfig(config),
       developerInstructions: "This is an isolated synthetic context-window test. Do not use tools or retrieve business facts. Return only the requested JSON."
@@ -63,7 +64,7 @@ async function main() {
     process.stdout.write(`${JSON.stringify({ stage: "large_context_test_started", inputBytes: Buffer.byteLength(input), configuredWindow: modelContextConfig(config).model_context_window })}\n`);
     progress = setInterval(() => process.stdout.write(`${JSON.stringify({ stage: "large_context_test_running", elapsedMs: Date.now() - started })}\n`), 45000);
     await client.startTurn({
-      threadId: thread.thread.id, model: "gpt-6-astra", effort: "xhigh",
+      threadId: thread.thread.id, model: "deepseek-v4-1-flash", effort: "high",
       input: [{ type: "text", text: input, text_elements: [] }],
       approvalPolicy: "never", sandboxPolicy: { type: "readOnly", networkAccess: false },
       outputSchema: { type: "object", additionalProperties: false,
@@ -74,7 +75,7 @@ async function main() {
     assert.ok(usage?.last?.inputTokens > 272000, "The actual model input must exceed the old 272K window.");
     assert.ok(usage.modelContextWindow > 272000, "The runtime must report the larger effective window.");
     assert.equal(compacted, false, "This test must verify the whole supplied context without compaction.");
-    process.stdout.write(`${JSON.stringify({ success: true, model: "gpt-6-astra", effectiveContextWindow: usage.modelContextWindow,
+    process.stdout.write(`${JSON.stringify({ success: true, model: "deepseek-v4-1-flash", effectiveContextWindow: usage.modelContextWindow,
       inputTokens: usage.last.inputTokens, outputTokens: usage.last.outputTokens, markersVerified: 3, sumVerified: true, compacted, elapsedMs: Date.now() - started })}\n`);
   } finally {
     clearTimeout(timer);

@@ -7,7 +7,7 @@ description: Turn already-validated live XBB executive facts into one truthful, 
 
 把 `xbb-executive-analyst` 已核验的本轮事实经过深入分析，整理成一张详细、清晰、手机可读的经营分析图。图应能单独看懂问题、主要发现、数字证据及口径；主 Agent 必须同时提供可独立阅读的文字答复，逐项保留结论、关键数字、解释与必要边界；图中已有数字也不能省略正文依据，图内文字不能替代文字答复。图片展示真实图形和经过计算验证的证据注释，不用泛泛文字卡代替分析。没有可诚实成图的事实时说明具体缺口。
 
-本 Skill 由主经营 Agent 按需委派的原生 `xbb_chart` 子 Agent 执行，固定 `gpt-6-astra/ultra`，主 Agent 保持 `xhigh`。子 Agent 只接收有效问题、当前已授权事实、日期分母边界和本 Skill 合同，`fork_turns=none`；不调用销帮帮、不访问网络或凭证、不使用旧事实、不再委派、不发送消息。先返回逐维度分析、覆盖清单及严格图规格，主 Agent 复核后统一答复；SVG/PNG 由项目确定性渲染器生成。
+本 Skill 由主经营 Agent 按需委派的原生 `xbb_chart` 子 Agent 执行，按用户批准固定 `qwen/qwen3.8-max/low`，主 Agent 保持 `medium`。子 Agent 只接收有效问题、当前已授权事实、日期分母边界和本 Skill 合同，`fork_context=false`；不调用销帮帮、不访问网络或凭证、不使用旧事实、不再委派、不发送消息。先返回逐维度分析、覆盖清单及严格图规格，主 Agent 复核后统一答复；SVG/PNG 由项目确定性渲染器生成。
 
 ## 生成协议
 

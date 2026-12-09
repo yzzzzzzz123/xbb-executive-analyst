@@ -188,10 +188,11 @@ function validateSpec(spec) {
   if (spec.type === "composite") {
     ensureExactFields(spec, ["type", "title", "subtitle", "note", "panels"], "综合图");
     ensureArrayRange(spec.panels, "panels", 2, 8);
-    const panels = spec.panels.map((panel) => {
+    const panels = spec.panels.map((panel, index) => {
       ensureObject(panel, "panel");
       if (panel.type === "composite") fail("综合图不能嵌套");
-      return validateSpec(panel);
+      try { return validateSpec(panel); }
+      catch (error) { throw new Error(`panels[${index}]: ${error.message}`, { cause: error }); }
     });
     ensureUnique(panels.map((panel) => panel.title), "panels.title");
     const panelData = panels.map((panel) => JSON.stringify(Object.fromEntries(Object.entries(panel)
@@ -226,9 +227,10 @@ function validateSpec(spec) {
   let findings = [];
   if (Object.hasOwn(spec, "findings")) {
     ensureArrayRange(spec.findings, "findings", 0, 4);
-    findings = spec.findings.map((finding) => {
+    findings = spec.findings.map((finding, index) => {
       if (finding === null) fail("findings 不能包含 null");
-      return normalizeFinding(finding, normalized);
+      try { return normalizeFinding(finding, normalized); }
+      catch (error) { throw new Error(`findings[${index}]: ${error.message}`, { cause: error }); }
     });
     const keys = findings.map((finding) => JSON.stringify(finding.finding));
     if (new Set(keys).size !== keys.length) fail("findings 不能重复同一关系");

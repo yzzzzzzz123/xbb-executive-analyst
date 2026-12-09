@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { PersistentCodexAgent, principalKeyFromUserId } = require("../shared/codex/persistent-agent.js");
-const { readCodexVersion, verifyCodexChatGptLogin } = require("../shared/codex/runtime.js");
+const { readCodexVersion, verifyModelProvider } = require("../shared/codex/runtime.js");
 const { classifyIsolationFailure } = require("../shared/codex/fatal-error.js");
 
 function elapsed(startedAtMs) {
@@ -33,15 +33,16 @@ async function runSmoke() {
     serviceLeasePath: business && runtime.serviceLeasePath ? runtime.serviceLeasePath : path.join(tempRoot, "service-lease.json"),
     agentTurnTimeoutMs: 300000,
     generalTurnTimeoutMs: 900000,
-    codexModel: "gpt-6-astra",
-    codexReasoningEffort: "xhigh",
+    inferenceProvider: "ppio",
+    codexModel: "deepseek-v4-1-flash",
+    codexReasoningEffort: "high",
     codexContextWindow: runtime.codexContextWindow || 872000,
     codexAutoCompactTokenLimit: runtime.codexAutoCompactTokenLimit || 750000,
     codexProxyUrl: runtime.codexProxyUrl,
     codexCommand: runtime.codexCommand,
     modelDrivenQueries: true
   };
-  verifyCodexChatGptLogin(config);
+  verifyModelProvider(config);
   const codexVersion = readCodexVersion(config);
   const access = Object.freeze({ userId: "local-smoke", scope: "all", companies: Object.freeze([]) });
   const principalKey = principalKeyFromUserId(access.userId, access);
@@ -136,7 +137,7 @@ async function runSmoke() {
         const metrics = [...new Set(queryTrace.flatMap((trace) => trace.metrics || []))].sort();
         if (JSON.stringify(metrics) !== JSON.stringify(["performance.ranking", "performance.total", "performance.trend"])) throw new Error("三维问题未精确覆盖总额、趋势和公司比较。");
         if (result.chart?.type !== "composite" || result.chart.panels.length < 3) throw new Error("三维问题未生成至少三个互补面板。");
-        if (!answerActivities.some((value) => value.status === "chart_agent_completed") || answerActivities.some((value) => value.status === "chart_agent_failed")) throw new Error("未通过原生 ultra 子 Agent 完成校验。");
+        if (!answerActivities.some((value) => value.status === "chart_agent_completed") || answerActivities.some((value) => value.status === "chart_agent_failed")) throw new Error("未通过原生出图 子 Agent 完成校验。");
         if (!answerActivities.some((value) => value.status === "chart_validated")) throw new Error("未经过出图前校验与手机预览。");
         const ranking = expectedPerformance?.ranking || [];
         const trend = expectedPerformance?.monthlyTrend || [];
@@ -158,7 +159,7 @@ async function runSmoke() {
         const ranking = expectedPerformance?.ranking || [];
         if (!panels.some((panel) => panel.type === "bar" && panel.categories.includes(ranking[0]?.company))) throw new Error("今日图未覆盖真实第一名。");
         if (panels.some((panel) => !panel.findings?.length)) throw new Error("今日分析图缺少可验证发现。");
-        if (!answerActivities.some((value) => value.status === "chart_agent_completed") || answerActivities.some((value) => value.status === "chart_agent_failed")) throw new Error("今日出图未完成原生 ultra 委派。");
+        if (!answerActivities.some((value) => value.status === "chart_agent_completed") || answerActivities.some((value) => value.status === "chart_agent_failed")) throw new Error("今日出图未完成原生出图 委派。");
         if (!answerActivities.some((value) => value.status === "chart_validated")) throw new Error("今日图未经过校验与手机预览。");
       }
       if (multidimensional || daily) {

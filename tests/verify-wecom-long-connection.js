@@ -336,8 +336,8 @@ function frame(messageId, userId, msgtype, body) {
     XBB_ACCESS_POLICY_PATH: "D:\\policy.json"
   } });
   assert.equal(config.modelProvider, "codex-app-server");
-  assert.equal(config.codexModel, "gpt-6-astra");
-  assert.equal(config.codexReasoningEffort, "xhigh");
+  assert.equal(config.codexModel, "deepseek-v4-1-flash");
+  assert.equal(config.codexReasoningEffort, "medium");
   assert.equal(config.modelDrivenQueries, true);
   assert.equal(config.agentTurnTimeoutMs, 300000);
   assert.equal(config.generalTurnTimeoutMs, 900000);

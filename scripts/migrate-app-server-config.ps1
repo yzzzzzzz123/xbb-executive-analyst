@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [string]$Path = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Codex\xbb-executive-analyst\bot-config.json')
 )
@@ -15,8 +15,8 @@ if ([string]::IsNullOrWhiteSpace([string]$stored.wecomBotSecretDpapi)) { throw '
 $parent = [IO.Path]::GetDirectoryName($resolved)
 $stored.schemaVersion = '4.0'
 $stored.modelProvider = 'codex-app-server'
-$stored.codexModel = 'gpt-6-astra'
-$stored.codexReasoningEffort = 'xhigh'
+$stored.codexModel = 'deepseek-v4-1-flash'
+$stored.codexReasoningEffort = 'high'
 if ($stored.PSObject.Properties.Name -notcontains 'codexContextWindow') { $stored | Add-Member -NotePropertyName codexContextWindow -NotePropertyValue 872000 }
 if ($stored.PSObject.Properties.Name -notcontains 'codexAutoCompactTokenLimit') { $stored | Add-Member -NotePropertyName codexAutoCompactTokenLimit -NotePropertyValue 750000 }
 if ($stored.PSObject.Properties.Name -contains 'modelTimeoutMs') { $stored.PSObject.Properties.Remove('modelTimeoutMs') }

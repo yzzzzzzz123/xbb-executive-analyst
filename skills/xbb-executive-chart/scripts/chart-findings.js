@@ -135,7 +135,7 @@ function compatibilityOverview(spec) {
 function normalizeFinding(value, spec) {
   if (value === null) return { finding: null, insight: compatibilityOverview(spec), focus: null };
   exactObject(value, ["relation", "subject", "baseline"], "对象");
-  if (!RELATIONS_BY_TYPE[spec.type]?.includes(value.relation)) fail("relation 不适用于当前图形");
+  if (!RELATIONS_BY_TYPE[spec.type]?.includes(value.relation)) fail(`relation 不适用于当前图形 ${spec.type}；允许 ${RELATIONS_BY_TYPE[spec.type]?.join("/") || "无"}`);
   const subject = resolveRef(value.subject, spec, "subject");
   const relation = value.relation;
   let baseline = null;

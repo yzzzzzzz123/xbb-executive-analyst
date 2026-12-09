@@ -29,11 +29,11 @@ const { LocalAppServerHost } = require("./app-server-host.js");
 const { modelContextConfig } = require("./model-context.js");
 const { CHART_AGENT_CONFIG, chartAgentContract } = require("./chart-agent-config.js");
 const { ChartAgentTracker } = require("./chart-agent-tracker.js");
-const { VALIDATE_CHART_TOOL, validateChartPreview } = require("./chart-validation-tool.js");
+const { VALIDATE_CHART_TOOL, VALIDATE_CHART_FROM_AGENT_TOOL, chartRepairSchema, validateChartPreview } = require("./chart-validation-tool.js");
 const { classifyModelError, safeModelErrorCode } = require("./model-error.js");
 const { classifyIsolationFailure, safeFatalCode, safeIsolationReason } = require("./fatal-error.js");
 const { buildVerifiedFallbackAnswer, falseTechnicalRefusalReason, hasUsableFacts } = require("./recovery-answer.js");
-const { GENERAL_RESPONSE_SCHEMA, WECOM_RESPONSE_SCHEMA, responseContractHash } = require("./response-contract.js");
+const { GENERAL_RESPONSE_SCHEMA, WECOM_RESPONSE_SCHEMA, parseModelJson, responseContractHash } = require("./response-contract.js");
 const { loadAgentState, saveAgentState } = require("./state-store.js");
 const { buildThreadInstructions } = require("./thread-instructions.js");
 const {
@@ -45,10 +45,11 @@ const {
   isTaskContinuation,
   updateTaskContext
 } = require("./context-policy.js");
-const { readCodexVersion, verifyCodexChatGptLogin } = require("./runtime.js");
+const { readCodexVersion, verifyModelProvider } = require("./runtime.js");
 const { REQUEST_CANCELLED, REQUEST_DEADLINE_EXCEEDED, createRequestLifecycle, isRequestLifecycleError } = require("./request-lifecycle.js");
 const { applyPlanUpdate, bindCheckpointTurn, createTaskCheckpoint, formatTaskCheckpoint, reviseTaskCheckpoint } = require("./task-checkpoint.js");
 const { extractAnswerPreview } = require("./answer-preview.js");
+const { PPIO_REASONING_EFFORTS } = require("../model-policy.js");
 
 const MAX_SESSION_ESTIMATED_INPUT_BYTES = 256 * 1024;
 const MAX_SESSION_TURNS = 24;
@@ -60,8 +61,6 @@ const MAX_AGENT_MESSAGE_BYTES = 64 * 1024;
 const MAX_AGENT_STREAM_BYTES = 128 * 1024;
 const MAX_CONSECUTIVE_TURN_START_FAILURES = 2;
 const MAX_SESSION_QUEUED_REQUESTS = 8;
-const DEFAULT_BUSINESS_TOTAL_TIMEOUT_MS = 20 * 60 * 1000;
-const DEFAULT_GENERAL_TOTAL_TIMEOUT_MS = 15 * 60 * 1000;
 const QUERY_TIMING_TERMINAL_STAGES = new Set(["completed", "failed", "cancelled", "expired", "rejected"]);
 const DOMAIN_QUERY_HINTS = Object.freeze({
   performance: "业绩",
@@ -330,19 +329,16 @@ class PersistentCodexAgent extends EventEmitter {
     this.instructions = options.instructions || buildThreadInstructions(this.projectRoot);
     this.hostFactory = options.hostFactory || LocalAppServerHost;
     this.clientFactory = options.clientFactory || ((host) => new AppServerClient({ endpoint: host.endpoint, token: host.token }));
-    this.verifyLogin = options.verifyLogin || verifyCodexChatGptLogin;
+    this.verifyLogin = options.verifyLogin || verifyModelProvider;
     this.readVersion = options.readVersion || readCodexVersion;
     this.loadState = options.loadState || loadAgentState;
     this.saveState = options.saveState || saveAgentState;
     this.statePath = config.agentStatePath;
-    this.businessTurnTimeoutMs = config.agentTurnTimeoutMs || 5 * 60 * 1000;
-    this.generalTurnTimeoutMs = config.generalTurnTimeoutMs || 15 * 60 * 1000;
-    this.businessTotalTimeoutMs = config.agentTotalTimeoutMs || DEFAULT_BUSINESS_TOTAL_TIMEOUT_MS;
-    this.generalTotalTimeoutMs = config.generalTotalTimeoutMs || Math.max(DEFAULT_GENERAL_TOTAL_TIMEOUT_MS, this.generalTurnTimeoutMs);
     this.contractHash = sha256(JSON.stringify({
       instructions: this.instructions,
       tool: queryToolContractHash(),
       chartValidationTool: VALIDATE_CHART_TOOL,
+      chartResultTool: VALIDATE_CHART_FROM_AGENT_TOOL,
       response: responseContractHash(),
       model: config.codexModel,
       effort: config.codexReasoningEffort,
@@ -466,10 +462,10 @@ class PersistentCodexAgent extends EventEmitter {
     }
   }
 
-  async answer({ question, access, principalKey, messageId, onProgress, onTiming, onAnswerPreview, signal, remainingMs }) {
+  async answer({ question, access, principalKey, messageId, reasoningEffort, onProgress, onTiming, onAnswerPreview, signal, remainingMs }) {
     assertLocalExecution();
     const pending = this._enqueue({
-      question, access, principalKey, messageId, onProgress, onTiming, onAnswerPreview, signal, remainingMs
+      question, access, principalKey, messageId, reasoningEffort, onProgress, onTiming, onAnswerPreview, signal, remainingMs
     });
     // Observe immediate admission failures while the graph schedules its first node.
     pending.catch(() => {});
@@ -513,7 +509,8 @@ class PersistentCodexAgent extends EventEmitter {
     return Object.freeze({ ...stats, principals: principals.length });
   }
 
-  async _enqueue({ question, access, principalKey, messageId, onProgress, onTiming, onAnswerPreview, signal, remainingMs, warmup = false }) {
+  async _enqueue({ question, access, principalKey, messageId, reasoningEffort, onProgress, onTiming, onAnswerPreview, signal, remainingMs, warmup = false }) {
+    if (reasoningEffort !== undefined && !PPIO_REASONING_EFFORTS.includes(reasoningEffort)) throw new Error("不支持的推理强度。");
     if (typeof question !== "string" || !question.trim()) throw new Error("问题不能为空。");
     if (Buffer.byteLength(question.trim(), "utf8") > MAX_USER_QUESTION_BYTES) {
       throw new Error(`问题长度不能超过 ${MAX_USER_QUESTION_BYTES} 字节。`);
@@ -522,13 +519,11 @@ class PersistentCodexAgent extends EventEmitter {
     let session = this.sessions.get(principalKey);
     const priorMode = session?.active ? (session.active.businessMode ? "xbb" : "general") : session?.lastMode;
     const routeMode = warmup ? "xbb" : routeSkill(question, priorMode).mode;
-    const timeoutMs = routeMode === "xbb" ? this.businessTotalTimeoutMs : this.generalTotalTimeoutMs;
     let request;
     const enqueuedAtMs = performance.now();
-    const lifecycle = createRequestLifecycle({ signal, remainingMs, timeoutMs, routeMode,
+    const lifecycle = createRequestLifecycle({ signal, remainingMs, routeMode,
       makeError: (kind) => {
-        const error = kind === "deadline" ? new AgentTurnTimeoutError(routeMode, timeoutMs)
-          : new AgentTurnFailureError("Codex Agent 请求已取消。", routeMode);
+        const error = new AgentTurnFailureError(kind === "deadline" ? "上游请求已取消。" : "Codex Agent 请求已取消。", routeMode);
         error.code = kind === "deadline" ? REQUEST_DEADLINE_EXCEEDED : REQUEST_CANCELLED;
         return error;
       },
@@ -541,7 +536,7 @@ class PersistentCodexAgent extends EventEmitter {
     });
     const waiter = { promise: lifecycle.promise, resolve: lifecycle.resolve, reject: lifecycle.reject, lifecycle, onProgress, onTiming, onAnswerPreview,
       enqueuedAtMs, executionStarted: false, firstModelDeltaSeen: false, firstAnswerPreviewSeen: false };
-    request = { question: question.trim(), access, messageId, waiter, warmup };
+    request = { question: question.trim(), access, messageId, reasoningEffort, waiter, warmup };
     if (lifecycle.settled) return waiter.promise;
     try {
       if (!this.started && this.startPromise) await lifecycle.wait(this.startPromise);
@@ -706,7 +701,6 @@ class PersistentCodexAgent extends EventEmitter {
     const correctionRouteOverride = active.businessMode && correctionIntent && (scopeChanged || entityScopeCorrection);
     if (incomingRoute.mode !== activeMode && !correctionRouteOverride) return false;
     if (!scopeChanged && !entityScopeCorrection) return false;
-    request.waiter.lifecycle?.limitDeadline(active.deadlineAtMs);
     request.waiter.lifecycle?.throwIfStopped();
 
     const priorContext = priorReplacement
@@ -775,6 +769,7 @@ class PersistentCodexAgent extends EventEmitter {
       messageId,
       waiter,
       warmup,
+      reasoningEffort,
       routeModeOverride,
       fastPlanOverride,
       preStartContext,
@@ -786,7 +781,8 @@ class PersistentCodexAgent extends EventEmitter {
       const active = session.active;
       const activeMode = active.businessMode ? "xbb" : "general";
       const incomingRoute = warmup ? Object.freeze({ mode: "xbb", reason: "skill-warmup" }) : routeSkill(question, activeMode);
-      if (!warmup && !active.warmup && incomingRoute.mode === activeMode) {
+      if (!warmup && !active.warmup && incomingRoute.mode === activeMode
+          && (reasoningEffort === undefined || reasoningEffort === active.reasoningEffort)) {
         const nextContinuation = isTaskContinuation(question, active.taskContext, activeMode, incomingRoute.reason);
         const nextTaskContext = updateTaskContext(active.taskContext, question, { mode: activeMode, continuation: nextContinuation });
         const nextSteerInput = steerInput(question, nextTaskContext);
@@ -824,13 +820,9 @@ class PersistentCodexAgent extends EventEmitter {
         ? Object.freeze({ mode: "xbb", reason: "prestart-correction" })
         : routeSkill(question, session.lastMode);
     const businessMode = route.mode === "xbb";
-    const timeoutMs = businessMode ? this.businessTurnTimeoutMs : this.generalTurnTimeoutMs;
-    const totalTimeoutMs = businessMode ? this.businessTotalTimeoutMs : this.generalTotalTimeoutMs;
-    const active = this._newActive(null, waiter, { allowTools: businessMode && !warmup, businessMode, routeReason: route.reason, warmup, timeoutMs, totalTimeoutMs,
-      deadlineAtMs: waiter.lifecycle?.deadline });
+    const active = this._newActive(null, waiter, { allowTools: businessMode && !warmup, businessMode, routeReason: route.reason, warmup });
     session.active = active;
     this._resetAnswerPreview(active);
-    this._armAbsoluteTimeout(session, active);
     let turnStartFailureCandidate = false;
     try {
       const hasFastPlanOverride = Object.hasOwn(request, "fastPlanOverride");
@@ -854,8 +846,9 @@ class PersistentCodexAgent extends EventEmitter {
       active.taskCheckpoint = this._checkpointForContext(session, businessMode, active.taskContext, question, continuation);
       session.taskCheckpoint = active.taskCheckpoint;
       const turnEffort = warmup ? (this.config.codexModel.startsWith("gpt-6") ? "low" : "none")
-        : this.config.codexModel.startsWith("gpt-6") ? this.config.codexReasoningEffort
-          : businessMode ? chooseTurnEffort(question, this.config.codexReasoningEffort) : chooseGeneralTurnEffort(question, this.config.codexReasoningEffort);
+        : reasoningEffort ?? (this.config.codexModel.startsWith("gpt-6") ? this.config.codexReasoningEffort
+          : businessMode ? chooseTurnEffort(question, this.config.codexReasoningEffort) : chooseGeneralTurnEffort(question, this.config.codexReasoningEffort));
+      active.reasoningEffort = turnEffort;
       let prefetchedFactPack = null;
       let prefetchedFactView = null;
       if (fastPlan) {
@@ -989,13 +982,8 @@ class PersistentCodexAgent extends EventEmitter {
       turnStartFailureCandidate = false;
       this.consecutiveAppServerFailures = 0;
       this._emit("activity", { status: "turn_started" });
-      this._armTurnTimeout(session, active);
     } catch (error) {
       if (isRequestLifecycleError(error)) throw error;
-      if (active.deadlineExceeded) {
-        if (active.deadlineHandling) await active.deadlineHandling;
-        return;
-      }
       const fatalTurnStartFailure = turnStartFailureCandidate
         && ++this.consecutiveAppServerFailures >= MAX_CONSECUTIVE_TURN_START_FAILURES;
       if (session.active === active) {
@@ -1021,7 +1009,6 @@ class PersistentCodexAgent extends EventEmitter {
     // Reject an invalid/future scope before sending a steer or transferring the
     // answer owner. A rejected correction must leave the original turn intact.
     const incomingPlan = active.businessMode ? queryPlanHint(request.question, this.config.modelDrivenQueries) : null;
-    request.waiter.lifecycle?.limitDeadline(active.deadlineAtMs);
     request.waiter.lifecycle?.throwIfStopped();
     this._markSessionStarted(request.waiter);
     const confirmedBoundary = this._snapshotConfirmedSteerState(active);
@@ -1071,7 +1058,6 @@ class PersistentCodexAgent extends EventEmitter {
         session.taskCheckpoint = active.taskCheckpoint;
         this._bindActiveCheckpoint(session, active);
         session.access = request.access;
-        this._armTurnTimeout(session, active);
         this._emit("activity", { status: "turn_steered" });
         await Promise.all(previousWaiters.map((previous) => this._notifyWaiter(previous, FOLLOW_UP_HANDOFF_RESULT.answer, false)));
         for (const previous of previousWaiters) previous.resolve(withRouteMode(FOLLOW_UP_HANDOFF_RESULT, active.businessMode));
@@ -1136,7 +1122,6 @@ class PersistentCodexAgent extends EventEmitter {
       this._interruptTurn(oldThreadId, oldTurnId);
       return;
     }
-    this._pauseTurnTimeout(active);
     this._cancelActiveQuery(active, "已取消的追问不再参与当前分析。");
     active.factGeneration += 1;
     void active.chartAgents?.stop();
@@ -1168,7 +1153,6 @@ class PersistentCodexAgent extends EventEmitter {
       if (session.active !== active) return;
       active.turnId = extractTurnId(result);
       this._bindActiveCheckpoint(session, active);
-      this._armTurnTimeout(session, active);
     } catch (error) {
       if (session.active === active) {
         const waiters = active.waiters.slice();
@@ -1190,7 +1174,7 @@ class PersistentCodexAgent extends EventEmitter {
       developerInstructions: this.instructions,
       config: this.threadConfig,
       ephemeral: false,
-      dynamicTools: [QUERY_XBB_DYNAMIC_TOOL, VALIDATE_CHART_TOOL]
+      dynamicTools: [QUERY_XBB_DYNAMIC_TOOL, VALIDATE_CHART_TOOL, VALIDATE_CHART_FROM_AGENT_TOOL]
     });
     const result = lifecycle ? await lifecycle.wait(starting) : await starting;
     lifecycle?.throwIfStopped();
@@ -1359,10 +1343,6 @@ class PersistentCodexAgent extends EventEmitter {
 
   _finishActive(session, active) {
     this._invalidateAnswerPreview(active, true);
-    if (active.timeout) clearTimeout(active.timeout);
-    if (active.absoluteTimeout) clearTimeout(active.absoluteTimeout);
-    active.timeout = null;
-    active.absoluteTimeout = null;
     this._abortActive(active, "Codex Agent 本轮已结束。");
     active.prefetchedFactAvailable = false;
     active.prefetchedFactView = null;
@@ -1380,11 +1360,12 @@ class PersistentCodexAgent extends EventEmitter {
       ? active.steerFactBoundary.latestFactView : active.latestFactView;
     if (!hasUsableFacts(factView)) return false;
     let answer;
-    try { answer = buildVerifiedFallbackAnswer(factView); } catch { return false; }
+    try { answer = buildVerifiedFallbackAnswer(factView, { reason }); } catch { return false; }
     this._recordSuccessfulTurn(session, active);
     const waiters = active.waiters.slice();
+    const diagnostics = this._turnDiagnostics(active);
     this._finishActive(session, active);
-    this._emit("activity", { status: "answer_recovered", reason, elapsedMs: Date.now() - active.startedAtMs });
+    this._emit("activity", { status: "answer_recovered", reason, elapsedMs: Date.now() - active.startedAtMs, ...diagnostics });
     for (const waiter of waiters) waiter.resolve(withRouteMode({ answer, chart: null }, active.businessMode));
     return true;
   }
@@ -1436,16 +1417,6 @@ class PersistentCodexAgent extends EventEmitter {
       answerPreview: null,
       startedAtMs: Date.now(),
       toolStartedAtMs: null,
-      timeoutMs: Number(options.timeoutMs || 0),
-      generationRemainingMs: Number(options.timeoutMs || 0),
-      generationRunningAt: null,
-      timeout: null,
-      totalTimeoutMs: Number(options.totalTimeoutMs || options.timeoutMs || 0),
-      deadlineAtMs: Math.min(options.deadlineAtMs ?? Infinity, performance.now() + Number(options.totalTimeoutMs || options.timeoutMs || 0)),
-      absoluteTimeout: null,
-      deadlineExceeded: false,
-      deadlineTimeoutMs: null,
-      deadlineHandling: null,
       abortController: new AbortController(),
       queryAbortController: null,
       prefetchInFlight: false,
@@ -1496,44 +1467,13 @@ class PersistentCodexAgent extends EventEmitter {
     });
   }
 
-  _pauseTurnTimeout(active) {
-    if (active.timeout) clearTimeout(active.timeout);
-    active.timeout = null;
-    if (active.generationRunningAt !== null) {
-      active.generationRemainingMs = Math.max(0, active.generationRemainingMs - (performance.now() - active.generationRunningAt));
-      active.generationRunningAt = null;
-    }
-  }
-
-  _armTurnTimeout(session, active, { resetAfterTool = false } = {}) {
-    this._pauseTurnTimeout(active);
-    if (session.active !== active || active.deadlineExceeded || !active.turnId || active.inFlightToolCount > 0 || active.chartAgents?.running) return;
-    if (resetAfterTool) active.generationRemainingMs = active.timeoutMs;
-    active.generationRunningAt = performance.now();
-    active.timeout = setTimeout(() => {
-      active.timeout = null;
-      if (session.active !== active || active.deadlineExceeded) return;
-      active.deadlineExceeded = true;
-      active.deadlineTimeoutMs = active.timeoutMs;
-      this._abortActive(active, "Codex Agent 本轮生成阶段超过时限。");
-      active.deadlineHandling = this._timeoutTurn(session, active).catch(() => {});
-    }, Math.max(0, active.generationRemainingMs));
-    active.timeout.unref?.();
-  }
-
-  _armAbsoluteTimeout(session, active) {
-    if (active.absoluteTimeout) clearTimeout(active.absoluteTimeout);
-    if (session.active !== active || active.deadlineExceeded) return;
-    const remainingMs = Math.max(0, active.deadlineAtMs - performance.now());
-    active.absoluteTimeout = setTimeout(() => {
-      active.absoluteTimeout = null;
-      if (session.active !== active || active.deadlineExceeded) return;
-      active.deadlineExceeded = true;
-      active.deadlineTimeoutMs = active.totalTimeoutMs;
-      this._abortActive(active, "Codex Agent 本轮端到端处理超过绝对时限。");
-      active.deadlineHandling = this._timeoutTurn(session, active).catch(() => {});
-    }, remainingMs);
-    active.absoluteTimeout.unref?.();
+  // 超时诊断只带数值与布尔，不带问题或正文：足以区分“上游停滞”（正文 0 字节）与
+  // “图表子 Agent 仍在运行”（chartAgentRunning=true），下次触发时限可直接定位。
+  _turnDiagnostics(active) {
+    return {
+      finalTextBytes: Buffer.byteLength(active?.finalText || active?.lastText || "", "utf8"),
+      chartAgentRunning: Boolean(active?.chartAgents?.running)
+    };
   }
 
   async _handleServerRequest(request) {
@@ -1542,7 +1482,7 @@ class PersistentCodexAgent extends EventEmitter {
       return;
     }
     const { threadId, turnId, tool } = request.params || {};
-    if (tool === "validate_xbb_chart") {
+    if (["validate_xbb_chart", "validate_xbb_chart_from_agent"].includes(tool)) {
       await this._validateChartRequest(request);
       return;
     }
@@ -1608,7 +1548,6 @@ class PersistentCodexAgent extends EventEmitter {
     };
     active.inFlightToolCount += 1;
     active.toolStartedAtMs = Date.now();
-    this._pauseTurnTimeout(active);
     this._emit("activity", { status: "tool_started" });
     active.queryPlan = args;
     try {
@@ -1721,7 +1660,6 @@ class PersistentCodexAgent extends EventEmitter {
       this._emit("activity", { status: "tool_failed", elapsedMs: Date.now() - active.toolStartedAtMs });
     } finally {
       active.inFlightToolCount = Math.max(0, active.inFlightToolCount - 1);
-      this._armTurnTimeout(session, active, { resetAfterTool: active.factGeneration === factGeneration });
     }
   }
 
@@ -1729,20 +1667,28 @@ class PersistentCodexAgent extends EventEmitter {
     const threadId = params?.threadId || params?.thread?.id;
     const session = [...this.sessions.values()].find((value) => value.threadId === threadId);
     if (!session) return;
-    if (method === "item/completed" && params?.item?.type === "subAgentActivity"
-        && session.active?.businessMode && params.turnId === session.active.turnId) {
+    // 原生 V1 用 collabAgentToolCall 汇报 spawn/wait，V2 才用 subAgentActivity（本项目
+    // features.multi_agent_v2=false）。两者都必须交给 ChartAgentTracker：等待图表子 Agent
+    // 的时间不能计入主 Agent 生成预算，否则子 Agent 一慢（2026-10-26 实测 12.8 分钟）
+    // 主轮就会在 300 秒处被判超时并降级成确定性摘要。
+    const chartItemType = params?.item?.type;
+    const isCollabItem = chartItemType === "collabAgentToolCall" || chartItemType === "CollabAgentToolCall";
+    if (method === "item/completed" && session.active?.businessMode
+        && (chartItemType === "subAgentActivity" || isCollabItem)) {
+      const senderThreadId = params.item.senderThreadId ?? params.item.sender_thread_id;
+      const ownedByTurn = params.turnId === session.active.turnId;
+      const ownedBySender = isCollabItem && typeof senderThreadId === "string" && senderThreadId === session.threadId;
+      if (!ownedByTurn && !ownedBySender) return;
       const active = session.active;
       active.chartAgents ||= new ChartAgentTracker(this.client);
       const stage = active.chartAgents.observe(params.item, { parentThreadId: session.threadId,
         factGeneration: active.factGeneration, revision: active.steerCount,
         hasFacts: active.latestFactView?.status === "ready" || active.lastReadyFactGeneration === active.factGeneration });
       if (stage === "started") {
-        this._pauseTurnTimeout(active);
         this._emit("activity", { status: "chart_agent_started" });
         void this._notifyProgress(session, "已取得本轮数据，图表子 Agent 正在逐项分析比较关系并设计综合图……");
       } else if (stage) {
         this._emit("activity", { status: stage === "completed" ? "chart_agent_completed" : "chart_agent_failed" });
-        this._armTurnTimeout(session, active, { resetAfterTool: true });
       }
       return;
     }
@@ -1840,7 +1786,8 @@ class PersistentCodexAgent extends EventEmitter {
   }
 
   async _validateChartRequest(request) {
-    const { threadId, turnId, arguments: args } = request.params || {};
+    const { threadId, turnId, tool, arguments: args } = request.params || {};
+    const fromAgent = tool === "validate_xbb_chart_from_agent";
     const session = [...this.sessions.values()].find((value) => value.threadId === threadId || value.active?.chartAgents?.children.has(threadId));
     const active = session?.active;
     const scope = { parentThreadId: session?.threadId, factGeneration: active?.factGeneration, revision: active?.steerCount };
@@ -1848,6 +1795,7 @@ class PersistentCodexAgent extends EventEmitter {
       && active.factGeneration === scope.factGeneration && active.steerCount === scope.revision && !active.steerInFlight;
     if (!active?.businessMode || !active.allowTools
         || (active.latestFactView?.status !== "ready" && active.lastReadyFactGeneration !== active.factGeneration)
+        || (fromAgent && session.threadId !== threadId)
         || (session.threadId === threadId ? active.turnId !== turnId : !await active.chartAgents.accepts(threadId, scope)) || !current()) {
       this.client.reject(request.id, "未授权或已失效的图表校验请求。");
       return;
@@ -1857,8 +1805,30 @@ class PersistentCodexAgent extends EventEmitter {
       return;
     }
     active.chartValidationInFlight = true;
+    let attemptedSpec = args?.spec;
     try {
-      const result = await validateChartPreview(args);
+      if (fromAgent) {
+        if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).some((key) => key !== "agentThreadId")
+            || typeof args.agentThreadId !== "string" || !args.agentThreadId.length || args.agentThreadId.length > 128) {
+          throw new Error("请只提供本轮已完成原生出图子任务的agentThreadId。");
+        }
+        const raw = await active.chartAgents?.readCompletedResult(args.agentThreadId, scope);
+        if (!current()) { this.client.reject(request.id, "图表范围已改变，请基于最新问题重新分析。"); return; }
+        if (!raw) throw new Error("该子任务结果未完成、已失效或无法读取；请改用validate_xbb_chart提交完整spec，不要重复请求原始结果。");
+        const child = parseModelJson(raw);
+        attemptedSpec = child && typeof child === "object" && !Array.isArray(child) ? child.chart : null;
+        if (!attemptedSpec) throw new Error("出图子任务没有提供可校验图表，请根据其具体缺口复核，不要编造图形。");
+        if (attemptedSpec.type === "validated") {
+          if (Object.keys(attemptedSpec).some((key) => !["type", "id"].includes(key))
+              || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(attemptedSpec.id || "")) {
+            throw new Error("子任务的图表引用结构无效。");
+          }
+          const saved = active.validatedCharts.get(attemptedSpec.id);
+          if (!saved || saved.factGeneration !== scope.factGeneration || saved.revision !== scope.revision) throw new Error("子任务的图表引用不属于本轮有效事实。");
+          attemptedSpec = saved.spec;
+        }
+      }
+      const result = await validateChartPreview(fromAgent ? { spec: attemptedSpec } : args);
       if (!current()) { this.client.reject(request.id, "图表范围已改变，请基于最新问题重新分析。"); return; }
       active.validatedCharts.set(result.id, { spec: result.spec, ...scope });
       this.client.respond(request.id, { success: true, contentItems: [
@@ -1869,7 +1839,10 @@ class PersistentCodexAgent extends EventEmitter {
       this._emit("activity", { status: "chart_validated" });
     } catch (error) {
       if (current()) this.client.respond(request.id, { success: false, contentItems: [{ type: "inputText", text: JSON.stringify({ status: "invalid",
-        message: sanitizeAgentText(error.message, { maxBytes: 1200 }), action: "修正完整规格后再次调用validate_xbb_chart；money金额原值用元，unit必须为空字符串。" }) }] });
+        message: sanitizeAgentText(error.message, { maxBytes: 1200 }),
+        action: (fromAgent ? "不要再次读取同一份未修改的子任务图表；源结果不可读时改用validate_xbb_chart提交完整spec，规格错误时先修正再用该工具校验。" : "")
+          + "按repairSchema一次修正全部字段后重试，不猜测字段。spec直接放图表；composite外层仅含type/title/subtitle/note/panels。单图或panels内面板填focus:null、finding:null，findings每项为relation/subject/baseline对象；引用为series/category/axis。money原值用元且unit为空字符串。",
+        repairSchema: fromAgent && !attemptedSpec ? null : chartRepairSchema(attemptedSpec) }) }] });
       else this.client.reject(request.id, "图表校验所属请求已结束。");
     } finally { active.chartValidationInFlight = false; }
   }
@@ -1877,7 +1850,6 @@ class PersistentCodexAgent extends EventEmitter {
   async _completeTurn(session, turn) {
     const active = session.active;
     if (!active) return;
-    if (active.timeout) clearTimeout(active.timeout);
     const items = Array.isArray(turn?.items) ? turn.items : [];
     const agentMessages = items.filter((item) => item?.type === "agentMessage" && typeof item.text === "string");
     const finalItem = [...agentMessages].reverse().find((item) => item.phase === "final_answer") || agentMessages.at(-1);
@@ -1950,29 +1922,6 @@ class PersistentCodexAgent extends EventEmitter {
       );
       for (const waiter of waiters) waiter.reject(error);
     }
-  }
-
-  async _timeoutTurn(session, active) {
-    if (session.active !== active) return;
-    active.deadlineExceeded = true;
-    this._abortActive(active, "Codex Agent 本轮绝对截止时间已到。");
-    this._interruptTurn(session.threadId, active.turnId);
-    if (session.active !== active) return;
-    const error = new AgentTurnTimeoutError(
-      active.businessMode ? "xbb" : "general",
-      active.deadlineTimeoutMs || active.timeoutMs
-    );
-    if (active.deadlineTimeoutMs === active.totalTimeoutMs) error.code = REQUEST_DEADLINE_EXCEEDED;
-    for (const waiter of active.pendingSteerWaiters) waiter.reject(error);
-    if (this._resolveVerifiedFallback(session, active, "turn_timeout")) {
-      this._invalidateThread(session, "turn_timeout");
-      return;
-    }
-    const waiters = [...active.waiters, ...active.pendingSteerWaiters];
-    this._finishActive(session, active);
-    this._invalidateThread(session, "turn_timeout");
-    this._emit("activity", { status: "turn_failed", elapsedMs: Date.now() - active.startedAtMs, reason: "turn_timeout" });
-    for (const waiter of waiters) waiter.reject(error);
   }
 
   async _notifyWaiter(waiter, text, sanitize = true) {

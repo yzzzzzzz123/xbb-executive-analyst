@@ -1093,6 +1093,32 @@ try {
     }
     if ($transientFailures.Count -ne 0) { throw "Transient CIM observation regression: $($transientFailures -join '; ')" }
 
+    # Windows can take more than two seconds to finish a healthy wide/directed
+    # read under load. The shared retry still has a strict four-second ceiling.
+    foreach ($observationElapsedMs in @(2500, 4500)) {
+        $latencyToken = if ($observationElapsedMs -eq 2500) { ('8' * 63) + '1' } else { ('8' * 63) + '2' }
+        $latencyMarker = New-RunnerIsolationTestMarker $latencyToken $markerCreatedAt $transientRoot
+        $script:latencyWideCalls = 0
+        $latencyClock = [pscustomobject]@{ ElapsedMilliseconds = [int64]0 }
+        $latencyRetry = [pscustomobject]@{ Remaining = 2; Clock = $latencyClock; DeadlineMs = $null }
+        $latencyFailed = $false
+        try {
+            $latencyObservation = Get-StableRunnerIsolationObservation -SnapshotSentinel $snapshotSentinel `
+                -Marker (Read-RunnerIsolationMarker $latencyMarker.Path) -NowAtMs ($markerCreatedAt + 60000) -RetryContext $latencyRetry `
+                -ProcessProvider {
+                    $script:latencyWideCalls += 1
+                    if ($script:latencyWideCalls -eq 1) { @($sentinelProcess, $unreadableUnrelated) }
+                    else { $latencyClock.ElapsedMilliseconds = [int64]$observationElapsedMs; @($sentinelProcess) }
+                } -RootProcessProvider { param([int]$TargetProcessId); @() }
+        } catch { $latencyFailed = $true }
+        if ($script:latencyWideCalls -ne 2 -or $latencyRetry.Remaining -ne 1 -or
+            $latencyFailed -ne ($observationElapsedMs -ge 4000) -or
+            -not [IO.File]::Exists($latencyMarker.Path) -or
+            -not [IO.Directory]::Exists($latencyMarker.GatewayWorkDirectory)) {
+            throw "CIM observation latency budget regression: $observationElapsedMs"
+        }
+    }
+
     $script:observationMutationCalls = 0
     $forbiddenObservationMutation = { $script:observationMutationCalls += 1; throw 'Read-only observation test attempted mutation.' }
     foreach ($scenario in @('persistent-unreadable', 'shared-retry-budget', 'final-zero-restart')) {
@@ -1239,7 +1265,7 @@ try {
     }
 
     # Deterministic monotonic-clock fixture: a fresh healthy sample arriving
-    # beyond the two-second retry budget is not accepted as timely recovery.
+    # beyond the four-second retry budget is not accepted as timely recovery.
     $script:retryClock = [pscustomobject]@{ ElapsedMilliseconds = 0 }
     $clockContext = [pscustomobject]@{ Remaining = 2; Clock = $script:retryClock; DeadlineMs = $null }
     $script:clockWideCalls = 0; $clockFailed = $false
@@ -1247,7 +1273,7 @@ try {
         Get-StableRunnerIsolationObservation -ProcessProvider {
             $script:clockWideCalls += 1
             if ($script:clockWideCalls -eq 1) { @($sentinelProcess, $unreadableUnrelated) }
-            else { $script:retryClock.ElapsedMilliseconds = 2001; @($sentinelProcess) }
+            else { $script:retryClock.ElapsedMilliseconds = 4001; @($sentinelProcess) }
         } -SnapshotSentinel $snapshotSentinel -Marker $noRetryMarker -NowAtMs ($markerCreatedAt + 60000) `
             -RetryContext $clockContext | Out-Null
     } catch { $clockFailed = $_.Exception.Message -eq 'Runner CIM observation retry budget expired.' }
@@ -2027,4 +2053,4 @@ if ($watchdog -notmatch 'Invoke-VerifiedRunnerIsolationRecovery' -or
     throw 'Watchdog does not recover marker-bound runner trees before forced service-root termination.'
 }
 
-Write-Output ([ordered]@{ success = $true; checks = 119; launcher = 'direct-hidden-node+windowsHide-watchdog-child'; processTree = 'verified-handle-root+allowlisted-descendants+external-lease-watchdog'; upgradeRollback = 'disabled-owned-task-xml+product-wide-generation-health+runner-isolation-migration'; repetition = 'main-logon-only+watchdog-five-minute-infinite-duration'; watchdogProcessGuard = 'fixed-global-maintenance-mutex+fenced-product-root+exact-lease-identity+two-empty-snapshot-recovery'; uninstallProcessGuard = 'fixed-global-maintenance-mutex+unique-product-root+handle-tree+runner-isolation-recovery'; observationRetry = 'two-shared-read-only-retries+monotonic-two-second-budget+consecutive-healthy-zero' } | ConvertTo-Json -Compress)
+Write-Output ([ordered]@{ success = $true; checks = 121; launcher = 'direct-hidden-node+windowsHide-watchdog-child'; processTree = 'verified-handle-root+allowlisted-descendants+external-lease-watchdog'; upgradeRollback = 'disabled-owned-task-xml+product-wide-generation-health+runner-isolation-migration'; repetition = 'main-logon-only+watchdog-five-minute-infinite-duration'; watchdogProcessGuard = 'fixed-global-maintenance-mutex+fenced-product-root+exact-lease-identity+two-empty-snapshot-recovery'; uninstallProcessGuard = 'fixed-global-maintenance-mutex+unique-product-root+handle-tree+runner-isolation-recovery'; observationRetry = 'two-shared-read-only-retries+monotonic-four-second-budget+consecutive-healthy-zero' } | ConvertTo-Json -Compress)
